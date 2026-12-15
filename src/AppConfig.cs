@@ -29,6 +29,12 @@ public sealed class AppConfig
     public bool FanBoost { get; set; } = false;     // opt-in: max-cooling fan curve near the CPU limit (loud)
     public bool DesktopSaver { get; set; } = true;  // no game running: Silent mode (Balanced only during sustained heavy work)
 
+    // Heat guard (any program): max fans at GpuHotC, Silent (lower CPU + GPU power) at GpuCriticalC. GPU temperature
+    // is what Windows reports for the discrete GPU (Task Manager's value); see HeatGuard.cs.
+    public bool HeatGuard { get; set; } = true;
+    public int GpuHotC { get; set; } = 85;
+    public int GpuCriticalC { get; set; } = 92;
+
     public static string Folder =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "D-Helper");
 

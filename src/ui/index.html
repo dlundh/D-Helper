@@ -115,7 +115,7 @@
   .ring .limit small { display: block; font-family: var(--body); font-weight: 600; font-size: 11px; color: var(--text-3); }
 
   /* metric tiles */
-  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 14px; margin-top: 18px; }
+  .tiles { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap: 14px; margin-top: 18px; }
   .tile { padding: 16px 18px; }
   .tile .k { color: var(--text-3); font-size: 12px; font-weight: 600; letter-spacing: .5px; text-transform: uppercase; }
   .tile .v { font-family: var(--head); font-weight: 800; font-size: 32px; letter-spacing: -1px; margin: 6px 0 10px; }
@@ -271,6 +271,12 @@
           <div class="sub"><span id="fpsSub">1% low --</span><span id="fpsTargetLbl">target --</span></div>
         </div>
         <div class="card tile">
+          <div class="k">GPU <span id="guardTag"></span></div>
+          <div class="v" id="gpuV">--<small>°C</small></div>
+          <div class="bar" id="gpuBar"><i style="width:0"></i><span class="mark" id="gpuHotMark" style="left:0"></span></div>
+          <div class="sub"><span id="gpuSub">load --</span><span id="gpuProc"></span></div>
+        </div>
+        <div class="card tile">
           <div class="k">Fans <span id="boostTag"></span></div>
           <div class="fans">
             <div class="fan-row"><span>CPU</span><div class="bar"><i id="fanCpuBar" style="width:0"></i></div><b id="fanCpu">--</b></div>
@@ -303,7 +309,12 @@
               <button data-mode="2">Silent</button><button data-mode="0">Balanced</button><button data-mode="1">Turbo</button>
             </div>
             <label class="toggle" style="margin-top:14px"><input type="checkbox" id="desktopSaver"><span class="sw"></span>Desktop saver: Silent when no game is running</label>
-            <div class="note">Lowest power, heat and fan noise in Windows. Steps up to Balanced only during sustained heavy work (70%+ CPU for 20 s), back to Silent after a minute of calm. Picking a mode above overrides it until your next game ends.</div>
+            <div class="note">Lowest power, heat and fan noise in Windows. Steps up to Balanced only during sustained heavy work (70%+ CPU or GPU for 20 s), back to Silent after a minute of calm. Picking a mode above overrides it until your next game ends.</div>
+          </div>
+          <div class="ctl">
+            <h3>Heat guard</h3>
+            <p>Protects the laptop from any program, not just games: max fans when the GPU reaches <span id="hotC">85</span>°C or the CPU nears its limit; Silent mode (lower CPU and GPU power) if the GPU reaches <span id="critC">92</span>°C. It goes back step by step after a minute of calm.</p>
+            <label class="toggle"><input type="checkbox" id="heatGuard"><span class="sw"></span>Heat guard</label>
           </div>
           <div class="ctl">
             <h3>Battery charge limit</h3>
@@ -463,6 +474,8 @@
     if (s.savingW >= 5) chips.push(`<span class="chip on">Saving ${s.savingW} W</span>`);
     if (s.undervoltActive) chips.push(`<span class="chip gold">Undervolt ${s.undervoltValue} active</span>`);
     if (s.coolingBoost) chips.push(`<span class="chip on"><span class="spin">✦</span>Fan boost</span>`);
+    if (s.heatGuard === "Fans") chips.push(`<span class="chip warn"><span class="spin">✦</span>Heat guard · max fans</span>`);
+    if (s.heatGuard === "Cooling") chips.push(`<span class="chip warn">Heat guard · Silent to cool down</span>`);
     if (s.powerCapW && s.strategy !== "Efficient") chips.push(`<span class="chip gold">Steady clocks · ${s.powerCapW} W cap</span>`);
     if (s.thermalLimited) chips.push(`<span class="chip warn">Thermal limit</span>`);
     if (s.powerLimited) chips.push(`<span class="chip warn">Power limit</span>`);
@@ -519,10 +532,21 @@
       : lowShown != null ? `1% low ${Math.round(lowShown)}` : s.game ? "measuring…" : "no game";
     $("fpsTargetLbl").textContent = bg && lowShown != null ? `1% low ${Math.round(lowShown)}` : `target ${tgt}+`;
 
+    // GPU (temperature from Windows; the firmware doesn't report it on this model)
+    const gt = s.gpuTemp, hot = s.gpuHotC || 85, crit = s.gpuCriticalC || 92;
+    $("gpuV").innerHTML = (gt == null ? "--" : Math.round(gt)) + "<small>°C</small>";
+    $("gpuBar").className = "bar" + (gt >= crit ? " red" : "");
+    $("gpuBar").firstElementChild.style.width = gt == null ? "0" : Math.min(100, Math.max(0, (gt - 30) / (crit + 8 - 30) * 100)) + "%";
+    $("gpuHotMark").style.left = ((hot - 30) / (crit + 8 - 30) * 100) + "%";
+    $("gpuSub").textContent = `load ${s.gpuLoad ?? 0}%`;
+    $("gpuProc").textContent = s.gpuProcess || "";
+    $("guardTag").innerHTML = s.heatGuard && s.heatGuard !== "Normal" ? `<span class="badge" style="margin-left:6px">${s.heatGuard === "Cooling" ? "COOLING" : "GUARD"}</span>` : "";
+    $("hotC").textContent = hot; $("critC").textContent = crit;
+
     const fan = (id, rpm) => { $(id).textContent = rpm > 0 ? rpm : (rpm === 0 ? "0" : "--"); $(id + "Bar").style.width = Math.min(100, Math.max(0, rpm) / 6500 * 100) + "%"; };
     fan("fanCpu", s.cpuFanRpm); fan("fanGpu", s.gpuFanRpm);
     $("boostTag").innerHTML = s.coolingBoost ? `<span class="badge" style="margin-left:6px">BOOST</span>` : "";
-    $("fanMode").textContent = s.coolingBoost ? "max cooling curve" : "firmware curve";
+    $("fanMode").textContent = s.coolingBoost || (s.heatGuard && s.heatGuard !== "Normal") ? "max cooling curve" : "firmware curve";
 
     // side: game mode
     const phaseTitle = { Off: "Game mode is off", Waiting: "Waiting for a game", GameIdle: "In game", GameUndervolted: "In game, tuned", Unavailable: "Unavailable" }[s.phase] || s.phase;
@@ -581,6 +605,7 @@
     $("safeNote").textContent = `At the desktop and when idle: ${cfg.safeUv}`;
     $("steadyClocks").checked = cfg.steadyClocks;
     $("fanBoost").checked = !!cfg.fanBoost;
+    $("heatGuard").checked = cfg.heatGuard !== false;
     $("desktopSaver").checked = cfg.desktopSaver !== false;
     const hk = cfg.hotkey || "unavailable";
     $("hotkeyHint").textContent = hk; $("hotkeyHint2").textContent = hk;
@@ -627,6 +652,7 @@
   $("runAtLogin").addEventListener("change", e => send({ cmd: "runAtLogin", value: e.target.checked }));
   $("steadyClocks").addEventListener("change", e => send({ cmd: "steady", value: e.target.checked }));
   $("fanBoost").addEventListener("change", e => send({ cmd: "fanBoost", value: e.target.checked }));
+  $("heatGuard").addEventListener("change", e => send({ cmd: "heatGuard", value: e.target.checked }));
   $("desktopSaver").addEventListener("change", e => send({ cmd: "desktopSaver", value: e.target.checked }));
   $("applyOnStart").addEventListener("change", e => send({ cmd: "applyOnStart", value: e.target.checked }));
 
@@ -721,7 +747,7 @@
       healthTitle: throttling ? (k % 60 > 46 ? "Throttling" : "Fixing it") : "Full speed",
       healthDetail: throttling ? "CPU reached its 93°C limit and is slowing itself down. Undervolt -40 and max fans are already on." : `CPU at ${(clock / 1000).toFixed(2)} GHz, no limits hit. Undervolt -40 is keeping temperatures down.`,
       cpuLoad: 55 + Math.round(Math.random() * 20), tctl: temp, tctlLimit: 93, powerW: 58 + Math.random() * 8, powerLimitW: 155,
-      clockMhz: Math.round(clock), peakClockMhz: 4610, maxClockMhz: 4800, cpuFanRpm: throttling ? 6100 : 4700, gpuFanRpm: throttling ? 6200 : 4900,
+      clockMhz: Math.round(clock), peakClockMhz: 4610, maxClockMhz: 4800, cpuFanRpm: throttling ? 6100 : 4700, gpuFanRpm: throttling ? 6200 : 4900, gpuTemp: throttling ? 88 : 71, gpuLoad: throttling ? 97 : 64, gpuProcess: "ollama", heatGuard: throttling ? "Fans" : "Normal", gpuHotC: 85, gpuCriticalC: 92,
       thermalLimited: throttling, powerLimited: false, clockDrop: throttling, undervoltActive: true, undervoltValue: -40, coolingBoost: throttling || k % 60 > 50,
       smuReady: true, smuStatus: "ready (Cezanne, PM table 0x400005)", events: events.slice(0, 40),
       powerCapW: (k % 60) > 50 || (k % 60) < 10 ? 98 : null, lagCount: mockLag + Math.floor(k / 60) + ((k % 60) > 44 ? 1 : 0),

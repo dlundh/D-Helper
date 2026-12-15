@@ -62,7 +62,7 @@ public sealed class MainForm : Form
         _game = new GameController(_acpi, _smu, _config);
         _game.Changed += () => { if (IsHandleCreated && !IsDisposed) BeginInvoke(PostState); };
         if (_game.CrashGuardMessage != null)
-            _tray.ShowBalloonTip(10000, "D-Helper crash guard", _game.CrashGuardMessage, ToolTipIcon.Warning);
+            _tray.ShowBalloonTip(10000, "D-Helper: after the last crash", _game.CrashGuardMessage, ToolTipIcon.Warning);
 
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _ = InitWebAsync();
@@ -132,6 +132,7 @@ public sealed class MainForm : Form
         targetFps = _config.TargetFps,
         fanBoost = _config.FanBoost,
         desktopSaver = _config.DesktopSaver,
+        heatGuard = _config.HeatGuard,
         hotkey = _hotkeyRegistered ? "Ctrl+Alt+L" : null,
         runAtLogin = AppConfig.RunAtLogin,
         applyOnStart = _config.ApplyOnStartup,
@@ -156,6 +157,7 @@ public sealed class MainForm : Form
             events =s.Events.Select(e => new { time = e.Time.ToString("HH:mm:ss"), e.Kind, e.Text }),
             advice = s.Advice,
             s.CrashGuardMessage,
+            s.GpuTemp, s.GpuLoad, s.GpuProcess, s.GpuName, s.HeatGuard, s.GpuHotC, s.GpuCriticalC,
             logError = Log.LastError,
         });
         if (s.CrashGuardMessage != null) _game.DismissCrashGuard();
@@ -176,6 +178,7 @@ public sealed class MainForm : Form
                 case "ready": _pageReady = true; PostConfig(); PostState(); break;
                 case "mode": ApplyMode(Int(), save: true); _game.UserPickedMode(); break;
                 case "desktopSaver": _config.DesktopSaver = Bool(); _config.Save(); _game.DesktopSaverChanged(); break;
+                case "heatGuard": _config.HeatGuard = Bool(); _config.Save(); break;
                 case "battery":
                     _config.BatteryLimit = Math.Clamp(Int(), 40, 100);
                     _acpi.SetBatteryLimit(_config.BatteryLimit);
@@ -301,7 +304,7 @@ public sealed class MainForm : Form
 
     private void UpdateTray(GameController.Snapshot s)
     {
-        string temp = s.Tctl.HasValue ? $" · {s.Tctl:F0}°C" : "";
+        string temp = (s.Tctl.HasValue ? $" · CPU {s.Tctl:F0}°C" : "") + (s.GpuTemp.HasValue ? $" · GPU {s.GpuTemp:F0}°C" : "");
         string text = $"D-Helper · {s.HealthTitle}{temp}";
         _tray.Text = text.Length > 63 ? text[..63] : text;
 
@@ -309,6 +312,13 @@ public sealed class MainForm : Form
         if (s.Health == GameController.Health.Throttling && _lastTrayHealth != GameController.Health.Throttling && !Visible)
             _tray.ShowBalloonTip(5000, "D-Helper: throttling", s.HealthDetail, ToolTipIcon.Warning);
         _lastTrayHealth = s.Health;
+
+        // The heat guard had to cut power: always warn, window open or not.
+        if (_game.HeatAlert is string alert)
+        {
+            _tray.ShowBalloonTip(10000, "D-Helper: laptop overheating", alert, ToolTipIcon.Warning);
+            _game.DismissHeatAlert();
+        }
     }
 
     // ---------- Export diagnostics ----------

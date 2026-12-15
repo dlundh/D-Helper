@@ -17,9 +17,27 @@ A small tray app for ASUS ROG / TUF laptops, built from the hardware protocol re
 | CPU / GPU temperature, fan RPM | ATKACPI `0x00120094`, `0x00120097`, `0x00110013`, `0x00110014` | CPU temp + both fans; no GPU temperature on this model |
 | GPU Eco / Standard | ATKACPI `0x00090020` (+ MUX `0x00090016`) | Not supported by this model's firmware, so the section is disabled |
 | Game mode: undervolt, CPU temperature limit, fan boost, telemetry | Ryzen SMU through the PawnIO driver + ATKACPI fan curves | Yes (Cezanne CPUs only) |
+| GPU temperature and load (any program) | Windows graphics kernel `D3DKMTQueryAdapterInfo` (Task Manager's source) + "GPU Engine" counters | Yes (RX 6800M) |
+| Heat guard: max fans at 85 °C GPU, Silent at 92 °C, crash record | `HeatGuard.cs`, `blackbox.json` | Yes |
 | Tray menu, start at sign-in, re-apply after sleep | `NotifyIcon`, Task Scheduler logon task, `SystemEvents.PowerModeChanged` | Yes |
 
 Settings, a log and per-game CSV sessions are kept in `%APPDATA%\D-Helper\`.
+
+## Heat guard and crash record
+
+Protects the laptop from any program, not only games (added after a local AI model kept the GPU at full load and the
+laptop went black twice, 2026-12-15):
+
+* **Max fans** when the discrete GPU stays at or above `GpuHotC` (85 °C) for 5 s, or the CPU is within 3 °C of its
+  limit under load. This ignores the fan-boost option: it is protection, not tuning.
+* **Silent mode** (lowest CPU and GPU power limits) when the GPU stays at or above `GpuCriticalC` (92 °C) for 3 s, or
+  is still hot after 2 minutes of max fans, with a tray warning. Nothing else changes the mode until it cools.
+* After a minute of calm it steps back one stage at a time. Toggle it on the Performance tab; thresholds are in
+  `config.json`.
+* The desktop saver counts GPU load as well as CPU load.
+* **Crash record:** the last 5 minutes of temperatures, loads, fans, mode and the busiest GPU program are kept in
+  `blackbox.json`. If Windows logged an unexpected shutdown after the last record, D-Helper says at the next start
+  what was going on and whether heat, the undervolt or a driver hang is the likely cause (`crash-reports.txt`).
 
 ## Dashboard
 

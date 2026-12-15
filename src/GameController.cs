@@ -19,7 +19,7 @@ namespace DHelper;
 /// Windows went down with the offset applied, so the game offset is made 5 less aggressive.
 /// WHEA hardware-error events seen while the offset is active do the same immediately.
 /// </summary>
-public sealed class GameController : IDisposable
+public sealed partial class GameController : IDisposable
 {
     public enum Phase { Off, Waiting, GameIdle, GameUndervolted, Unavailable }
     public enum Health { Unknown, Idle, Optimal, Watch, Throttling }
@@ -36,7 +36,8 @@ public sealed class GameController : IDisposable
         int? PowerCapW, int LagCount, string LearningStatus,
         double? Fps, double? FpsLow, int TargetFps, string Strategy, int? BudgetW, int? SavingW, string? ModeName, bool GameForeground,
         double? LastGameFps, double? LastGameFpsLow, int? LastGameFpsAgeSec,
-        IReadOnlyList<Event> Events, IReadOnlyList<Advice> Advice, string? CrashGuardMessage);
+        IReadOnlyList<Event> Events, IReadOnlyList<Advice> Advice, string? CrashGuardMessage,
+        float? GpuTemp, int GpuLoad, string? GpuProcess, string? GpuName, string HeatGuard, int GpuHotC, int GpuCriticalC);
 
     /// <summary>Efficient = hold the FPS target with the least power. Performance = the game needs everything.</summary>
     public enum Strategy { None, Efficient, Performance }
@@ -128,6 +129,11 @@ public sealed class GameController : IDisposable
         try { _perfCounter = new PerformanceCounter("Processor Information", "% Processor Performance", "_Total"); _perfCounter.NextValue(); }
         catch { _perfCounter = null; }
         CheckCrashMarker();
+        if (CheckLastCrash() is string crash)
+        {
+            AddEvent("warn", crash);
+            CrashGuardMessage = CrashGuardMessage == null ? crash : CrashGuardMessage + " " + crash;
+        }
         _fps.Start();
         AddEvent("info", "D-Helper started" + (_smu.IsReady ? "" : " (Game mode unavailable: " + _smu.Status + ")")
             + (_fps.IsRunning ? "" : " (FPS monitor " + _fps.Status + ")"));
@@ -155,7 +161,8 @@ public sealed class GameController : IDisposable
                 ActiveGame != null ? (_currentMode >= 0 ? ModeName(_currentMode) : null) : (_desktopMode >= 0 ? ModeName(_desktopMode) : null),
                 _gameForeground,
                 _lastFgFps, _lastFgLow, _lastFgFps != null ? (int)(DateTime.Now - _lastFgTime).TotalSeconds : null,
-                _events.ToList(), _advice.ToList(), CrashGuardMessage);
+                _events.ToList(), _advice.ToList(), CrashGuardMessage,
+                LastGpu?.TempC, LastGpu?.LoadPct ?? 0, LastGpu?.TopProcess, LastGpu?.Name, Guard.ToString(), _config.GpuHotC, _config.GpuCriticalC);
         }
     }
 
@@ -226,8 +233,11 @@ public sealed class GameController : IDisposable
             SampleClock();
             _fps.EnsureRunning();
             LastTelemetry = _smu.IsReady ? _smu.ReadTelemetry() : null;
+            SampleGpu();
+            UpdateHeatGuard();
 
-            if (ActiveGame == null) UpdateDesktopSaver();
+            if (GuardHolding) { } // the heat guard owns the mode until things cool down
+            else if (ActiveGame == null) UpdateDesktopSaver();
             else _desktopMode = -1; // the game owns the mode; re-evaluate after it closes
 
             if (!_smu.IsReady)
@@ -254,9 +264,10 @@ public sealed class GameController : IDisposable
                     ApplyLiveChanges();
                     UpdateHardThrottleGuard();
                     UpdateUndervoltGate();
-                    UpdateCooling();
+                    if (!GuardHolding) UpdateCooling();
                     // During a firmware hard throttle every reading is meaningless (0.4 GHz, single-digit FPS): hold.
-                    if (Collapsed) { }
+                    // While the heat guard holds Silent, power controllers would only fight it: hold too.
+                    if (Collapsed || GuardHolding) { }
                     else if (_strategy == Strategy.Efficient) UpdateEfficiency();
                     else { UpdatePowerCap(); CheckEfficiencyReturn(); }
                     ReassertCeiling();
@@ -268,6 +279,7 @@ public sealed class GameController : IDisposable
             }
 
             AssessHealth();
+            RecordBlackBox();
         }
         catch (Exception ex)
         {
@@ -305,8 +317,10 @@ public sealed class GameController : IDisposable
     private void UpdateDesktopSaver()
     {
         if (!_config.DesktopSaver || _saverPaused) { _desktopMode = -1; return; }
-        _desktopBusySeconds = LastCpuLoad >= DesktopBusyPct ? _desktopBusySeconds + 1 : 0;
-        _desktopQuietSeconds = LastCpuLoad < DesktopQuietPct ? _desktopQuietSeconds + 1 : 0;
+        // GPU work counts too (e.g. a local AI model: busy GPU, idle CPU): Balanced gives it the stronger fan curve.
+        int load = Math.Max(LastCpuLoad, LastGpu?.LoadPct ?? 0);
+        _desktopBusySeconds = load >= DesktopBusyPct ? _desktopBusySeconds + 1 : 0;
+        _desktopQuietSeconds = load < DesktopQuietPct ? _desktopQuietSeconds + 1 : 0;
 
         int want = _desktopMode;
         if (_desktopMode == -1) want = AsusAcpi.ModeSilent;
@@ -317,7 +331,7 @@ public sealed class GameController : IDisposable
         _acpi.SetPerformanceMode(want);
         string why = _desktopMode == -1 ? "no game running" : want == AsusAcpi.ModeBalanced ? "sustained heavy work" : "work finished";
         if (_desktopMode != -1 || _lastDesktopEventMode != want) AddEvent("info", $"Desktop saver: {ModeName(want)} ({why})");
-        Log.Write($"Desktop saver -> {ModeName(want)} ({why}, load {LastCpuLoad}%)");
+        Log.Write($"Desktop saver -> {ModeName(want)} ({why}, CPU {LastCpuLoad}%, GPU {LastGpu?.LoadPct ?? 0}%)");
         _lastDesktopEventMode = want;
         _desktopMode = want;
         _desktopBusySeconds = _desktopQuietSeconds = 0;
@@ -1259,6 +1273,8 @@ public sealed class GameController : IDisposable
             _csv?.Dispose();
             _perfCounter?.Dispose();
             _fps.Dispose();
+            if (Guard != GuardState.Normal) GuardRelease("D-Helper closing");
+            _gpu.Dispose();
         }
     }
 
