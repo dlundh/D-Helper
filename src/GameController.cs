@@ -90,6 +90,9 @@ public sealed partial class GameController : IDisposable
     private int _budgetW, _currentMode = -1;
     private int _tightSeconds, _comfySeconds, _noFpsSeconds, _maxedSeconds, _recoverSeconds, _stableBudgetSeconds;
     private DateTime _lastBudgetChange, _lastBudgetEvent;
+    private int _onTargetSeconds, _probeFloorW;     // probing down while the FPS target holds
+    private DateTime _probeFloorUntil;
+    private bool _lastStepWasProbe;
     private long _prevIdle, _prevTotal;
     private StreamWriter? _csv;
 
@@ -362,6 +365,9 @@ public sealed partial class GameController : IDisposable
         _appliedTctl = _config.GameTempTarget;
         _highLoadSeconds = _lowLoadSeconds = _hotSeconds = _coolSeconds = _throttleSeconds = 0;
         _tightSeconds = _comfySeconds = _noFpsSeconds = _maxedSeconds = _recoverSeconds = _stableBudgetSeconds = 0;
+        _onTargetSeconds = _probeFloorW = 0;
+        _probeFloorUntil = DateTime.MinValue;
+        _lastStepWasProbe = false;
         _peakClockMhz = 0;
         _coolingBoost = false;
         _currentMode = -1;
@@ -656,19 +662,26 @@ public sealed partial class GameController : IDisposable
         }
         _noFpsSeconds = 0;
 
-        bool tight = fps < target * 1.10 || low < target * 0.85;
+        // On target = what the player asked for. A game with a frame cap at the target (PoE2 at 60, 2026-12-17)
+        // can never exceed it, so "tight" must not demand headroom above the target: with the old fps < 66 rule
+        // it was always tight, went to Turbo at full power and kept the fans at 6300 rpm all session.
+        bool onTarget = fps >= target * 0.97 && low >= target * 0.85;
+        bool tight = !onTarget;
         bool comfy = fps > target * 1.30 && low >= target * 0.95;
+        // Loading screens and cut scenes draw a handful of frames whatever the power: not a sign of struggling.
+        bool loading = fps < target * 0.5;
         _tightSeconds = tight ? _tightSeconds + 1 : 0;
         _comfySeconds = comfy ? _comfySeconds + 1 : 0;
+        _onTargetSeconds = onTarget ? _onTargetSeconds + 1 : 0;
         double since = (DateTime.Now - _lastBudgetChange).TotalSeconds;
         bool atWall = t != null && t.TctlValue >= _appliedTctl - 1 && LastCpuLoad >= GamingLoadPct;
         _wallSeconds = atWall ? _wallSeconds + 1 : 0;
 
         // FPS tight while already at full power or at the temperature limit: more power can't help here.
         // Count it towards max performance instead of fighting (trim for heat vs raise for FPS).
-        if (tight && (_budgetW >= MaxBudgetW || atWall))
+        if (tight && !loading && (_budgetW >= MaxBudgetW || atWall))
         {
-            if (++_maxedSeconds >= 10)
+            if (++_maxedSeconds >= 30)
             {
                 SwitchToPerformance(atWall
                     ? $"it can't hold {target} fps even at the CPU's {_appliedTctl}°C limit"
@@ -691,18 +704,39 @@ public sealed partial class GameController : IDisposable
             }
             else
             {
+                // If a probe just went below what the game needs, keep away from that budget for a while.
+                if (_lastStepWasProbe)
+                {
+                    _probeFloorW = _budgetW;
+                    _probeFloorUntil = DateTime.Now.AddMinutes(5);
+                }
+                _lastStepWasProbe = false;
                 ApplyBudget(Math.Min(MaxBudgetW, (int)(_budgetW * 1.2) + 3));
-                BudgetEvent("action", $"FPS {fps:F0} (1% low {low:F0}) close to {target}: power raised to {_budgetW} W");
+                BudgetEvent("action", $"FPS {fps:F0} (1% low {low:F0}) under {target}: power raised to {_budgetW} W");
             }
         }
         else if (comfy && _comfySeconds >= 5 && since >= 4 && _budgetW > _config.MinPowerCapW)
         {
+            _lastStepWasProbe = false;
             ApplyBudget(Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.92)));
             BudgetEvent("good", $"{fps:F0} fps is plenty: power lowered to {_budgetW} W ({ModeName(_currentMode)})");
         }
+        else if (onTarget && _onTargetSeconds >= 10 && since >= 10 && _budgetW > _config.MinPowerCapW)
+        {
+            // Holding the target (e.g. at a frame cap): try a little less power, and with it a quieter mode and
+            // fan curve. If FPS drops, the raise above undoes it and that budget is avoided for 5 minutes.
+            int next = Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.95));
+            bool floorActive = DateTime.Now < _probeFloorUntil && next <= _probeFloorW;
+            if (!floorActive && next < _budgetW)
+            {
+                _lastStepWasProbe = true;
+                ApplyBudget(next);
+                BudgetEvent("good", $"Holding {target} fps: trying {_budgetW} W ({ModeName(_currentMode)}) for less heat and fan noise");
+            }
+        }
 
         if (!tight) _maxedSeconds = 0;
-        if (!tight && !comfy)
+        if (onTarget && !comfy)
         {
             if (++_stableBudgetSeconds % 60 == 0) _learner.RecordEfficient(_budgetW);
         }
@@ -724,15 +758,20 @@ public sealed partial class GameController : IDisposable
         AddEvent("warn", $"{ActiveGame}: {why}. Max performance: Turbo, undervolt, fans and steady clocks.");
     }
 
-    /// <summary>In max performance, go back to saving power once the game clearly has frames to spare.</summary>
+    /// <summary>
+    /// In max performance, go back to saving power once the game holds its target. (It used to need 1.5x the
+    /// target, which a game capped at the target never reaches, so it stayed in Turbo for good.) If the game
+    /// really needs full power, the efficient controller simply settles at the maximum budget.
+    /// </summary>
     private void CheckEfficiencyReturn()
     {
         int target = _config.TargetFps;
-        bool spare = _gameForeground && _fpsAvg is double f && _fpsLow is double l && f > target * 1.5 && l >= target;
+        bool spare = _gameForeground && _fpsAvg is double f && _fpsLow is double l && f >= target * 0.97 && l >= target * 0.9;
         _recoverSeconds = spare ? _recoverSeconds + 1 : 0;
-        if (_recoverSeconds < 20) return;
+        if (_recoverSeconds < 30) return;
         _strategy = Strategy.Efficient;
-        _tightSeconds = _comfySeconds = _maxedSeconds = 0;
+        _tightSeconds = _comfySeconds = _maxedSeconds = _onTargetSeconds = 0;
+        _lastStepWasProbe = false;
         ApplyBudget(_capW ?? MaxBudgetW);
         AddEvent("good", $"{ActiveGame} has frames to spare ({_fpsAvg:F0} fps): back to saving power");
     }
