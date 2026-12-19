@@ -370,6 +370,7 @@ public sealed partial class GameController : IDisposable
         _highLoadSeconds = _lowLoadSeconds = _hotSeconds = _coolSeconds = _throttleSeconds = 0;
         _tightSeconds = _comfySeconds = _noFpsSeconds = _maxedSeconds = _recoverSeconds = _stableBudgetSeconds = 0;
         _onTargetSeconds = _probeFloorW = 0;
+        ResetPowerSearch();
         _probeFloorUntil = DateTime.MinValue;
         _lastStepWasProbe = false;
         _peakClockMhz = 0;
@@ -607,6 +608,7 @@ public sealed partial class GameController : IDisposable
         _triggerW = Math.Min((int)peak, _triggerW ?? int.MaxValue);
         _lastCeilingLearned = DateTime.Now;
         _ceilingShortSeconds = 0;
+        _step = null;   // a power test running into a throttle measured nothing useful
         _learner.RecordCeiling(ceiling, _triggerW);
         if (_strategy == Strategy.Efficient) { if (_budgetW > ceiling) ApplyBudget(ceiling); }
         else if (_capW == null || _capW > ceiling) ApplyPowerCap(ceiling, "firmware emergency throttle");
@@ -630,6 +632,8 @@ public sealed partial class GameController : IDisposable
         bool atCeiling = t.SlowValue >= cw - 3;
         bool headroom = t.TctlValue < _appliedTctl - 3;
         bool quiet = (DateTime.Now - _lastCeilingLearned).TotalSeconds >= CeilingRaiseWaitSeconds;
+        // In efficient mode, only when the last measured step up still bought frames (else the ceiling isn't what holds FPS back).
+        if (_strategy == Strategy.Efficient && (!_lastUpGained || _step != null)) { _ceilingShortSeconds = 0; return; }
         _ceilingShortSeconds = shortOfTarget && atCeiling && headroom && quiet && cw < limit ? _ceilingShortSeconds + 1 : 0;
         if (_ceilingShortSeconds < CeilingRaiseEverySeconds) return;
         _ceilingShortSeconds = 0;
@@ -678,6 +682,7 @@ public sealed partial class GameController : IDisposable
             _smu.SetPowerLimits(watts, watts, (int)(watts * 1.1));
             _capW = watts;
         }
+        if (watts != _budgetW) _atBudget.Clear();   // the baseline belongs to the old budget
         _budgetW = watts;
         _lastBudgetChange = DateTime.Now;
     }
@@ -729,43 +734,40 @@ public sealed partial class GameController : IDisposable
         bool atWall = t != null && t.TctlValue >= _appliedTctl - 1 && LastCpuLoad >= GamingLoadPct;
         _wallSeconds = atWall ? _wallSeconds + 1 : 0;
 
-        // FPS tight while already at full power or at the temperature limit: more power can't help here.
-        // Count it towards max performance instead of fighting (trim for heat vs raise for FPS).
-        if (tight && !loading && (_budgetW >= MaxBudgetW || atWall))
+        // Samples at the current budget once it has settled: the baseline for the next measured power step.
+        if (since >= SettleSeconds && !loading && _step == null)
+        {
+            _atBudget.Add((fps, low));
+            if (_atBudget.Count > 15) _atBudget.RemoveAt(0);
+        }
+
+        // Max performance (Turbo, undervolt, fan boost) only where it can still pay: at the temperature limit, or
+        // at full power when the last measured step up still bought frames. At full power with no gain from the
+        // last step, more power and fan noise buy nothing: stay efficient.
+        if (tight && !loading && _step == null && (atWall || (_budgetW >= MaxBudgetW && _lastUpGained)))
         {
             if (++_maxedSeconds >= 30)
             {
                 SwitchToPerformance(atWall
                     ? $"it can't hold {target} fps even at the CPU's {_appliedTctl}°C limit"
-                    : $"it needs full power to reach {target} fps");
+                    : $"it still gained frames from every step up to full power and is under {target} fps");
                 return;
             }
         }
 
-        if (atWall && !tight && _wallSeconds >= 3 && since >= 3 && _budgetW > _config.MinPowerCapW)
+        if (_step != null)
+        {
+            if (since >= SettleSeconds) EvaluateStep(fps, low, loading);
+        }
+        else if (atWall && !tight && _wallSeconds >= 3 && since >= 3 && _budgetW > _config.MinPowerCapW)
         {
             // At the temperature limit with frames to spare: a little less power gives steadier frames.
             ApplyBudget((int)(_budgetW * 0.94));
             BudgetEvent("action", $"CPU at its {_appliedTctl}°C limit: power trimmed to {_budgetW} W for steadier frames");
         }
-        else if (tight && _tightSeconds >= 2 && since >= 2)
+        else if (tight && !loading && !atWall && _tightSeconds >= 3 && since >= SettleSeconds)
         {
-            if (_budgetW >= MaxBudgetW || atWall)
-            {
-                // handled above
-            }
-            else
-            {
-                // If a probe just went below what the game needs, keep away from that budget for a while.
-                if (_lastStepWasProbe)
-                {
-                    _probeFloorW = _budgetW;
-                    _probeFloorUntil = DateTime.Now.AddMinutes(5);
-                }
-                _lastStepWasProbe = false;
-                ApplyBudget(Math.Min(MaxBudgetW, (int)(_budgetW * 1.2) + 3));
-                BudgetEvent("action", $"FPS {fps:F0} (1% low {low:F0}) under {target}: power raised to {_budgetW} W");
-            }
+            PowerSearch(fps, low, target);
         }
         else if (comfy && _comfySeconds >= 5 && since >= 4 && _budgetW > _config.MinPowerCapW)
         {
@@ -776,7 +778,7 @@ public sealed partial class GameController : IDisposable
         else if (onTarget && _onTargetSeconds >= 10 && since >= 10 && _budgetW > _config.MinPowerCapW)
         {
             // Holding the target (e.g. at a frame cap): try a little less power, and with it a quieter mode and
-            // fan curve. If FPS drops, the raise above undoes it and that budget is avoided for 5 minutes.
+            // fan curve. If FPS drops, the power search undoes it and that budget is avoided for 5 minutes.
             int next = Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.95));
             bool floorActive = DateTime.Now < _probeFloorUntil && next <= _probeFloorW;
             if (!floorActive && next < _budgetW)
@@ -788,7 +790,9 @@ public sealed partial class GameController : IDisposable
         }
 
         if (!tight) _maxedSeconds = 0;
-        if (onTarget && !comfy)
+        // Remember the budget that holds the target, or, when the target is out of reach, the one past which
+        // more power stopped buying frames: the next session starts there.
+        if ((onTarget && !comfy) || (tight && _step == null && KneeHolds))
         {
             if (++_stableBudgetSeconds % 60 == 0) _learner.RecordEfficient(_budgetW);
         }
@@ -798,6 +802,162 @@ public sealed partial class GameController : IDisposable
         {
             _lastCapReassert = DateTime.Now;
             _smu.SetPowerLimits(c, c, (int)(c * 1.1));
+        }
+    }
+
+    // ---------- power search: the most FPS for the least power when the target is out of reach ----------
+    // The old rule raised power 20 % every 2 s while under the target and then went to full Turbo with fan boost,
+    // without ever checking that the watts bought frames. BF6 (GPU-bound, ~90 % GPU load) ran 100-119 W for the
+    // same ~50 fps it got at 80-99 W. Now every step is an experiment: change the budget, measure FPS for 10 s,
+    // keep the step only if it paid (up: +4 % FPS or +12 % 1% low; down: lost at most 3 % / 10 %), else undo it.
+    // The budget where more stopped paying (the knee) is held for 3 minutes, then tested again, since scenes change.
+    private sealed class PowerStep
+    {
+        public int FromW, ToW;
+        public double BaseFps, BaseLow;
+        public DateTime Started = DateTime.Now;
+        public readonly List<(double Fps, double Low)> Samples = new();     // at the new budget (B)
+        public readonly List<(double Fps, double Low)> Recheck = new();     // back at the old budget (A again)
+        public bool Rechecking;
+        public bool Up => ToW > FromW;
+    }
+    private PowerStep? _step;
+    private readonly List<(double Fps, double Low)> _atBudget = new();
+    private int? _kneeW;
+    private DateTime _kneeUntil = DateTime.MinValue, _nextDownTry = DateTime.MinValue;
+    private bool _lastUpGained = true;   // until measured, assume power helps (the old behaviour)
+    // A/B/A: FPS drifts with the action (in BF6 fights two 10 s windows at the same power differ by 3 %+ a third
+    // of the time), so B is compared with the old budget measured both before and after it. Thresholds checked
+    // against Dec 2026 BF6/PoE2 session logs: wrongly keeping a useless step 3-15 % of the time, and each verdict
+    // is re-tested after 3 minutes anyway.
+    private const int SettleSeconds = 3, MeasureSeconds = 8, StepTimeoutSeconds = 60, KneeHoldSeconds = 180;
+    // A jump this big from B alone is far above the scene noise: keep it without re-measuring A (quick start).
+    private const double ClearGain = 0.10;
+    private const double UpKeepGain = 0.04, UpKeepLowGain = 0.12, DownMaxLoss = 0.03, DownMaxLowLoss = 0.10;
+
+    private bool KneeHolds => _kneeW is int k && DateTime.Now < _kneeUntil && _budgetW >= k;
+
+    private void ResetPowerSearch()
+    {
+        _step = null;
+        _atBudget.Clear();
+        _kneeW = null;
+        _kneeUntil = _nextDownTry = DateTime.MinValue;
+        _lastUpGained = true;
+    }
+
+    private void PowerSearch(double fps, double low, int target)
+    {
+        if (_atBudget.Count < 5) return;   // no settled baseline at this budget yet
+        double baseFps = _atBudget.Average(x => x.Fps), baseLow = _atBudget.Average(x => x.Low);
+
+        if (_budgetW < MaxBudgetW && !KneeHolds)
+        {
+            // If an on-target probe just went below what the game needs, keep away from that budget for a while.
+            if (_lastStepWasProbe)
+            {
+                _probeFloorW = _budgetW;
+                _probeFloorUntil = DateTime.Now.AddMinutes(5);
+            }
+            _lastStepWasProbe = false;
+            // Far under the target: bigger steps, so the search gets there quickly.
+            double factor = baseFps < target * 0.8 ? 1.15 : 1.10;
+            StartStep(Math.Min(MaxBudgetW, (int)(_budgetW * factor) + 3), baseFps, baseLow,
+                $"FPS {baseFps:F0} (1% low {baseLow:F0}) under {target}: testing whether more power helps");
+        }
+        else if (DateTime.Now >= _nextDownTry && _budgetW > _config.MinPowerCapW)
+        {
+            // At the knee or at full power and still short: check whether less power gives the same frames.
+            StartStep(Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.90)), baseFps, baseLow,
+                $"FPS {baseFps:F0} at {_budgetW} W: testing whether less power gives the same");
+        }
+    }
+
+    private void StartStep(int toW, double baseFps, double baseLow, string why)
+    {
+        int from = _budgetW;
+        if (toW == from) return;
+        _step = new PowerStep { FromW = from, ToW = toW, BaseFps = baseFps, BaseLow = baseLow };
+        ApplyBudget(toW);
+        if (_budgetW == from) { _step = null; return; }
+        _step.ToW = _budgetW;
+        Log.Write($"Power step {from} -> {_budgetW} W: {why}");
+    }
+
+    private void EvaluateStep(double fps, double low, bool loading)
+    {
+        var st = _step!;
+        var into = st.Rechecking ? st.Recheck : st.Samples;
+        if (!loading) into.Add((fps, low));
+        if (into.Count < MeasureSeconds)
+        {
+            if ((DateTime.Now - st.Started).TotalSeconds > StepTimeoutSeconds)
+            {
+                // Loading screens or tabbing out kept us from measuring: no conclusion, back to where we were.
+                _step = null;
+                ApplyBudget(st.FromW);
+                Log.Write($"Power step {st.FromW} -> {st.ToW} W abandoned: not enough frames to measure");
+            }
+            return;
+        }
+        double f = st.Samples.Average(x => x.Fps), l = st.Samples.Average(x => x.Low);
+        bool clearGain = st.Up && (f - st.BaseFps) / Math.Max(1, st.BaseFps) >= ClearGain;
+        if (!st.Rechecking && !clearGain)
+        {
+            // B measured: go back to A and measure it again, so drift in the scene cancels out.
+            st.Rechecking = true;
+            ApplyBudget(st.FromW);
+            return;
+        }
+
+        if (st.Rechecking)
+        {
+            st.BaseFps = (st.BaseFps + st.Recheck.Average(x => x.Fps)) / 2;
+            st.BaseLow = (st.BaseLow + st.Recheck.Average(x => x.Low)) / 2;
+        }
+        double gain = (f - st.BaseFps) / Math.Max(1, st.BaseFps), lowGain = (l - st.BaseLow) / Math.Max(1, st.BaseLow);
+        _step = null;
+        // A step that paid is (re)applied; otherwise the old budget stays, and its fresh samples are the baseline.
+        bool keep = clearGain || (st.Up ? gain >= UpKeepGain || lowGain >= UpKeepLowGain : -gain <= DownMaxLoss && -lowGain <= DownMaxLowLoss);
+        ApplyBudget(keep ? st.ToW : st.FromW);
+        _atBudget.Clear(); _atBudget.AddRange(keep || !st.Rechecking ? st.Samples : st.Recheck);
+
+        if (st.Up)
+        {
+            if (keep)
+            {
+                _lastUpGained = true;
+                _kneeW = null;
+                BudgetEvent("action", $"{st.FromW} -> {st.ToW} W bought frames ({st.BaseFps:F0} -> {f:F0} fps): keeping {st.ToW} W");
+            }
+            else
+            {
+                _lastUpGained = false;
+                _kneeW = st.FromW;
+                _kneeUntil = DateTime.Now.AddSeconds(KneeHoldSeconds);
+                _nextDownTry = DateTime.Now.AddSeconds(60);
+                _maxedSeconds = 0;
+                BudgetEvent("good", $"{st.ToW} W gave {f:F0} fps vs {st.BaseFps:F0} at {st.FromW} W: more power doesn't help, staying at {st.FromW} W ({ModeName(_currentMode)})");
+            }
+            Log.Write($"Power step up {st.FromW} -> {st.ToW} W: fps {st.BaseFps:F1} -> {f:F1}, low {st.BaseLow:F1} -> {l:F1} -> {(_budgetW == st.ToW ? "kept" : "undone")}");
+        }
+        else
+        {
+            bool sameFrames = keep;
+            if (sameFrames)
+            {
+                _kneeW = st.ToW;
+                _kneeUntil = DateTime.Now.AddSeconds(KneeHoldSeconds);
+                _nextDownTry = DateTime.Now.AddSeconds(60);
+                BudgetEvent("good", $"{st.ToW} W gives the same {f:F0} fps as {st.FromW} W: saving {st.FromW - st.ToW} W ({ModeName(_currentMode)})");
+            }
+            else
+            {
+                _kneeW = st.FromW;
+                _kneeUntil = DateTime.Now.AddSeconds(KneeHoldSeconds);
+                _nextDownTry = DateTime.Now.AddSeconds(KneeHoldSeconds);
+            }
+            Log.Write($"Power step down {st.FromW} -> {st.ToW} W: fps {st.BaseFps:F1} -> {f:F1}, low {st.BaseLow:F1} -> {l:F1} -> {(sameFrames ? "kept" : "undone")}");
         }
     }
 
@@ -824,6 +984,7 @@ public sealed partial class GameController : IDisposable
         _strategy = Strategy.Efficient;
         _tightSeconds = _comfySeconds = _maxedSeconds = _onTargetSeconds = 0;
         _lastStepWasProbe = false;
+        ResetPowerSearch();
         ApplyBudget(_capW ?? MaxBudgetW);
         AddEvent("good", $"{ActiveGame} has frames to spare ({_fpsAvg:F0} fps): back to saving power");
     }
@@ -1176,7 +1337,12 @@ public sealed partial class GameController : IDisposable
             }
             else if (_strategy == Strategy.Efficient)
             {
-                SetHealth(Health.Watch, "Adding power", $"{fps:F0} fps (1% low {low:F0}) is under your {target} fps target: raising power now.");
+                SetHealth(Health.Watch, _step != null ? "Testing power" : KneeHolds ? "Best for the power" : "Adding power",
+                    _step != null
+                        ? $"{fps:F0} fps (1% low {low:F0}), under your {target} fps target: measuring whether {_step.ToW} W gives more frames than {_step.FromW} W."
+                        : KneeHolds
+                            ? $"{fps:F0} fps (1% low {low:F0}) at {watts}: more power didn't raise FPS here, so D-Helper stays at {_budgetW} W ({ModeName(_currentMode)}). The GPU or the game is the limit; lower graphics settings to get closer to {target}."
+                            : $"{fps:F0} fps (1% low {low:F0}) is under your {target} fps target: adding power step by step and checking each step pays.");
             }
             else
             {
