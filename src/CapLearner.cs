@@ -36,6 +36,7 @@ public sealed class CapLearner
         public int? BestCapW { get; set; }
         public int? EfficientBudgetW { get; set; }   // least power that held the FPS target last time
         public int? CeilingW { get; set; }           // above this the firmware hard-throttled the CPU (0.4 GHz)
+        public int? CeilingTriggerW { get; set; }    // lowest peak that set off such a throttle
         public int Sessions { get; set; }
         public DateTime Updated { get; set; }
         public Dictionary<int, CapStat> Stats { get; set; } = new();
@@ -176,10 +177,24 @@ public sealed class CapLearner
     public int? Ceiling(string game) =>
         _store.Games.TryGetValue(game, out var p) ? p.CeilingW : null;
 
-    public void RecordCeiling(int watts)
+    public int? CeilingTrigger(string game) =>
+        _store.Games.TryGetValue(game, out var p) ? p.CeilingTriggerW : null;
+
+    /// <summary>The ceiling was holding the game under its FPS target with thermal headroom: allow more power.</summary>
+    public void RaiseCeiling(int watts, int maxCapW)
     {
         if (_profile == null) return;
         _profile.CeilingW = watts;
+        _profile.Updated = DateTime.Now;
+        _maxCapW = Math.Max(_maxCapW, maxCapW);
+        Save();
+    }
+
+    public void RecordCeiling(int watts, int? triggerW = null)
+    {
+        if (_profile == null) return;
+        _profile.CeilingW = watts;
+        if (triggerW != null) _profile.CeilingTriggerW = triggerW;
         _profile.Updated = DateTime.Now;
         if (_maxCapW > watts) _maxCapW = watts;
         if (_center is int c && c > watts) _center = watts;

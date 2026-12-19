@@ -273,6 +273,7 @@ public sealed partial class GameController : IDisposable
                     if (Collapsed || GuardHolding) { }
                     else if (_strategy == Strategy.Efficient) UpdateEfficiency();
                     else { UpdatePowerCap(); CheckEfficiencyReturn(); }
+                    if (!Collapsed && !GuardHolding) UpdateCeilingRecovery();
                     ReassertCeiling();
                     WriteCsv();
                     string fps = _fpsAvg is double f ? $"{f:F0} fps · " : "";
@@ -356,6 +357,9 @@ public sealed partial class GameController : IDisposable
         _wallSeconds = _headroomSeconds = _loadedSeconds = 0;
         if (_origSlowW <= 0) _origStapmW = _origSlowW = _origFastW = 150;
         _ceilingW = _learner.Ceiling(game);
+        _triggerW = _learner.CeilingTrigger(game);
+        _lastCeilingLearned = DateTime.MinValue;
+        _ceilingShortSeconds = 0;
         _collapseSeconds = 0;
         _recentPowerW.Clear();
         int? perfStart = _learner.BeginSession(game, Math.Min(_origSlowW - 1, _ceilingW ?? int.MaxValue), _config.MinPowerCapW); // top probe ≈ uncapped
@@ -561,10 +565,21 @@ public sealed partial class GameController : IDisposable
 
     private bool Collapsed => _collapseSeconds > 0;
 
+    // 2026-12-18, BF6: one throttle was learned twice. A single 0 MHz sensor reading mid-throttle ended the
+    // "collapse", the next 399 MHz reading started a new one, and the ceiling was cut again from the same peak
+    // (105 W -> 90 W -> 76 W). The game then ran at 76 W, 2.3 GHz, ~77 °C and ~33 fps for the rest of the session.
+    // So: a 0 MHz reading is "no reading", one throttle episode teaches one ceiling, and a ceiling that holds the
+    // game under its FPS target with thermal headroom is raised again in small steps.
+    private DateTime _lastCeilingLearned = DateTime.MinValue;
+    private int? _triggerW;                 // lowest peak that set off a throttle in this game
+    private int _ceilingShortSeconds;
+    private const int ThrottleEpisodeSeconds = 180, CeilingRaiseWaitSeconds = 300, CeilingRaiseEverySeconds = 60, CeilingStepW = 5;
+
     private void UpdateHardThrottleGuard()
     {
         var t = LastTelemetry;
-        bool collapsed = LastCpuLoad >= CollapseLoadPct && _clockMhz > 0 && _clockMhz < CollapseMhz;
+        if (_clockMhz <= 0) return;         // no clock reading this second: neither the start nor the end of a throttle
+        bool collapsed = LastCpuLoad >= CollapseLoadPct && _clockMhz < CollapseMhz;
         _collapseSeconds = collapsed ? _collapseSeconds + 1 : 0;
         if (!collapsed && t != null)
         {
@@ -574,6 +589,11 @@ public sealed partial class GameController : IDisposable
         if (_collapseSeconds != 2) return;
 
         double peak = _recentPowerW.Count > 0 ? _recentPowerW.Max() : 0;
+        if ((DateTime.Now - _lastCeilingLearned).TotalSeconds < ThrottleEpisodeSeconds)
+        {
+            Log.Write($"Hard throttle at {_clockMhz} MHz again within {ThrottleEpisodeSeconds} s: same episode, ceiling stays {_ceilingW} W");
+            return;
+        }
         if (peak < MinCeilingW / 0.85)
         {
             // Not after high power: some other cause (e.g. charger unplugged). Log it, nothing to learn.
@@ -581,14 +601,46 @@ public sealed partial class GameController : IDisposable
             Log.Write($"Hard throttle at {_clockMhz} MHz, load {LastCpuLoad}%, recent peak {peak:F0} W - no ceiling learned");
             return;
         }
-        int ceiling = Math.Max(MinCeilingW, (int)(Math.Min(peak, _ceilingW ?? peak) * 0.85));
+        // 85 % of this peak, or the existing ceiling if that is already lower. Never 85 % of the old ceiling.
+        int ceiling = Math.Max(MinCeilingW, Math.Min((int)(peak * 0.85), _ceilingW ?? int.MaxValue));
         _ceilingW = ceiling;
-        _learner.RecordCeiling(ceiling);
+        _triggerW = Math.Min((int)peak, _triggerW ?? int.MaxValue);
+        _lastCeilingLearned = DateTime.Now;
+        _ceilingShortSeconds = 0;
+        _learner.RecordCeiling(ceiling, _triggerW);
         if (_strategy == Strategy.Efficient) { if (_budgetW > ceiling) ApplyBudget(ceiling); }
         else if (_capW == null || _capW > ceiling) ApplyPowerCap(ceiling, "firmware emergency throttle");
         AddEvent("warn", $"Firmware emergency throttle: CPU forced to {_clockMhz / 1000.0:F1} GHz right after drawing {peak:F0} W. " +
-            $"{ActiveGame} is now kept at {ceiling} W or less, here and in future sessions. The firmware releases the CPU by itself after about a minute.");
+            $"{ActiveGame} is now kept at {ceiling} W or less for now. The firmware releases the CPU by itself after about a minute.");
         Log.Write($"HARD THROTTLE: {_clockMhz} MHz at {LastCpuLoad}% load after {peak:F0} W peak -> ceiling {ceiling} W for {ActiveGame}");
+    }
+
+    /// <summary>
+    /// A ceiling must not cost the FPS target when the CPU has thermal headroom. If FPS is under the target while
+    /// the CPU sits at the ceiling and is not hot, the ceiling goes up 5 W per minute after 5 quiet minutes, up to
+    /// 90 % of the lowest peak that set off a throttle (or the firmware's own limit if that is unknown).
+    /// </summary>
+    private void UpdateCeilingRecovery()
+    {
+        var t = LastTelemetry;
+        if (_ceilingW is not int cw || t == null || !_gameForeground || _fpsAvg is not double fps || _fpsLow is not double low) { _ceilingShortSeconds = 0; return; }
+        int target = _config.TargetFps;
+        int limit = Math.Min(_origSlowW, _triggerW is int tw ? (int)(tw * 0.9) : _origSlowW);
+        bool shortOfTarget = fps >= target * 0.5 && (fps < target * 0.97 || low < target * 0.85);
+        bool atCeiling = t.SlowValue >= cw - 3;
+        bool headroom = t.TctlValue < _appliedTctl - 3;
+        bool quiet = (DateTime.Now - _lastCeilingLearned).TotalSeconds >= CeilingRaiseWaitSeconds;
+        _ceilingShortSeconds = shortOfTarget && atCeiling && headroom && quiet && cw < limit ? _ceilingShortSeconds + 1 : 0;
+        if (_ceilingShortSeconds < CeilingRaiseEverySeconds) return;
+        _ceilingShortSeconds = 0;
+
+        int raised = Math.Min(limit, cw + CeilingStepW);
+        _ceilingW = raised;
+        _learner.RaiseCeiling(raised, Math.Min(_origSlowW - 1, raised));
+        if (_strategy == Strategy.Efficient) ApplyBudget(Math.Min(MaxBudgetW, _budgetW + CeilingStepW));
+        else if (_capW == null) _smu.SetPowerLimits(raised, raised, (int)(raised * 1.1));
+        AddEvent("good", $"{ActiveGame} at {fps:F0} fps (1% low {low:F0}) is held back by the throttle ceiling at {t.TctlValue:F0}°C: ceiling raised to {raised} W");
+        Log.Write($"Ceiling raised {cw} -> {raised} W for {ActiveGame} ({fps:F0} fps, {t.TctlValue:F0}°C, limit {limit} W)");
     }
 
     /// <summary>Firmware may rewrite power limits (mode changes): keep the CPU under the ceiling when uncapped.</summary>
