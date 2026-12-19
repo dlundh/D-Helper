@@ -90,7 +90,7 @@ public sealed partial class GameController : IDisposable
     private int _budgetW, _currentMode = -1;
     private int _tightSeconds, _comfySeconds, _noFpsSeconds, _maxedSeconds, _recoverSeconds, _stableBudgetSeconds;
     private DateTime _lastBudgetChange, _lastBudgetEvent;
-    private int _onTargetSeconds, _probeFloorW;     // probing down while the FPS target holds
+    private int _onTargetSeconds, _probeFloorW, _probeFromW;     // probing down while the FPS target holds
     private DateTime _probeFloorUntil;
     private bool _lastStepWasProbe;
     private long _prevIdle, _prevTotal;
@@ -759,6 +759,16 @@ public sealed partial class GameController : IDisposable
         {
             if (since >= SettleSeconds) EvaluateStep(fps, low, loading);
         }
+        else if (_lastStepWasProbe && tight && !loading && _tightSeconds >= 2)
+        {
+            // An on-target probe cost frames: undo it at once instead of waiting for a measured step up, and keep
+            // away from that budget for 5 minutes. (20:57 in PoE2: a probe to 93 W left the 1% low at 32 for a minute.)
+            _lastStepWasProbe = false;
+            _probeFloorW = _budgetW;
+            _probeFloorUntil = DateTime.Now.AddMinutes(5);
+            ApplyBudget(_probeFromW);
+            BudgetEvent("action", $"{_probeFloorW} W cost frames (1% low {low:F0}): back to {_budgetW} W");
+        }
         else if (atWall && !tight && _wallSeconds >= 3 && since >= 3 && _budgetW > _config.MinPowerCapW)
         {
             // At the temperature limit with frames to spare: a little less power gives steadier frames.
@@ -775,15 +785,16 @@ public sealed partial class GameController : IDisposable
             ApplyBudget(Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.92)));
             BudgetEvent("good", $"{fps:F0} fps is plenty: power lowered to {_budgetW} W ({ModeName(_currentMode)})");
         }
-        else if (onTarget && _onTargetSeconds >= 10 && since >= 10 && _budgetW > _config.MinPowerCapW)
+        else if (onTarget && low >= target * 0.9 && _onTargetSeconds >= 60 && since >= 60 && _budgetW > _config.MinPowerCapW)
         {
-            // Holding the target (e.g. at a frame cap): try a little less power, and with it a quieter mode and
-            // fan curve. If FPS drops, the power search undoes it and that budget is avoided for 5 minutes.
+            // Holding the target with margin for a minute (e.g. at a frame cap): try a little less power, and with it a
+            // quieter mode and fan curve. If FPS drops, it is undone at once and that budget is avoided for 5 minutes.
             int next = Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.95));
             bool floorActive = DateTime.Now < _probeFloorUntil && next <= _probeFloorW;
             if (!floorActive && next < _budgetW)
             {
                 _lastStepWasProbe = true;
+                _probeFromW = _budgetW;
                 ApplyBudget(next);
                 BudgetEvent("good", $"Holding {target} fps: trying {_budgetW} W ({ModeName(_currentMode)}) for less heat and fan noise");
             }
@@ -809,8 +820,8 @@ public sealed partial class GameController : IDisposable
     // The old rule raised power 20 % every 2 s while under the target and then went to full Turbo with fan boost,
     // without ever checking that the watts bought frames. BF6 (GPU-bound, ~90 % GPU load) ran 100-119 W for the
     // same ~50 fps it got at 80-99 W. Now every step is an experiment: change the budget, measure FPS for 10 s,
-    // keep the step only if it paid (up: +4 % FPS or +12 % 1% low; down: lost at most 3 % / 10 %), else undo it.
-    // The budget where more stopped paying (the knee) is held for 3 minutes, then tested again, since scenes change.
+    // keep the step only if it paid (up: +3 % FPS or +5 % 1% low; down: lost at most 2 % / 3 %), else undo it.
+    // The budget where more stopped paying (the knee) is held for 1 minute, then tested again, since scenes change.
     private sealed class PowerStep
     {
         public int FromW, ToW;
@@ -830,10 +841,14 @@ public sealed partial class GameController : IDisposable
     // of the time), so B is compared with the old budget measured both before and after it. Thresholds checked
     // against Dec 2026 BF6/PoE2 session logs: wrongly keeping a useless step 3-15 % of the time, and each verdict
     // is re-tested after 3 minutes anyway.
-    private const int SettleSeconds = 3, MeasureSeconds = 8, StepTimeoutSeconds = 60, KneeHoldSeconds = 180;
+    // Lag first (2026-12-18, PoE2 capped at 60): a test that adds power costs no frames, one that removes power
+    // does. The first tuning (keep up only at +12 % lows, keep down at up to -10 % lows, retry up after 3 min)
+    // ratcheted down 98 -> 88 -> 83 W, where the 1% lows sat under target 100 % of the time for 5-6 minutes,
+    // vs 27-33 % at 95-104 W. So: retry up after 1 minute on easy evidence, try down every 5 minutes on strict.
+    private const int SettleSeconds = 3, MeasureSeconds = 8, StepTimeoutSeconds = 60, KneeHoldSeconds = 60, DownTrySeconds = 300;
     // A jump this big from B alone is far above the scene noise: keep it without re-measuring A (quick start).
     private const double ClearGain = 0.10;
-    private const double UpKeepGain = 0.04, UpKeepLowGain = 0.12, DownMaxLoss = 0.03, DownMaxLowLoss = 0.10;
+    private const double UpKeepGain = 0.03, UpKeepLowGain = 0.05, DownMaxLoss = 0.02, DownMaxLowLoss = 0.03;
 
     private bool KneeHolds => _kneeW is int k && DateTime.Now < _kneeUntil && _budgetW >= k;
 
@@ -842,7 +857,8 @@ public sealed partial class GameController : IDisposable
         _step = null;
         _atBudget.Clear();
         _kneeW = null;
-        _kneeUntil = _nextDownTry = DateTime.MinValue;
+        _kneeUntil = DateTime.MinValue;
+        _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);   // no cuts in the first minutes of a session
         _lastUpGained = true;
     }
 
@@ -935,7 +951,7 @@ public sealed partial class GameController : IDisposable
                 _lastUpGained = false;
                 _kneeW = st.FromW;
                 _kneeUntil = DateTime.Now.AddSeconds(KneeHoldSeconds);
-                _nextDownTry = DateTime.Now.AddSeconds(60);
+                _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);
                 _maxedSeconds = 0;
                 BudgetEvent("good", $"{st.ToW} W gave {f:F0} fps vs {st.BaseFps:F0} at {st.FromW} W: more power doesn't help, staying at {st.FromW} W ({ModeName(_currentMode)})");
             }
@@ -948,14 +964,14 @@ public sealed partial class GameController : IDisposable
             {
                 _kneeW = st.ToW;
                 _kneeUntil = DateTime.Now.AddSeconds(KneeHoldSeconds);
-                _nextDownTry = DateTime.Now.AddSeconds(60);
+                _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);
                 BudgetEvent("good", $"{st.ToW} W gives the same {f:F0} fps as {st.FromW} W: saving {st.FromW - st.ToW} W ({ModeName(_currentMode)})");
             }
             else
             {
                 _kneeW = st.FromW;
                 _kneeUntil = DateTime.Now.AddSeconds(KneeHoldSeconds);
-                _nextDownTry = DateTime.Now.AddSeconds(KneeHoldSeconds);
+                _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);
             }
             Log.Write($"Power step down {st.FromW} -> {st.ToW} W: fps {st.BaseFps:F1} -> {f:F1}, low {st.BaseLow:F1} -> {l:F1} -> {(sameFrames ? "kept" : "undone")}");
         }
