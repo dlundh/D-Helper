@@ -271,6 +271,7 @@ public sealed partial class GameController : IDisposable
                     // During a firmware hard throttle every reading is meaningless (0.4 GHz, single-digit FPS): hold.
                     // While the heat guard holds Silent, power controllers would only fight it: hold too.
                     if (Collapsed || GuardHolding) { }
+                    else if (_perfTrial != null) { if (_strategy == Strategy.Performance) UpdatePowerCap(); UpdatePerfTrial(); }
                     else if (_strategy == Strategy.Efficient) UpdateEfficiency();
                     else { UpdatePowerCap(); CheckEfficiencyReturn(); }
                     if (!Collapsed && !GuardHolding) UpdateCeilingRecovery();
@@ -609,6 +610,7 @@ public sealed partial class GameController : IDisposable
         _lastCeilingLearned = DateTime.Now;
         _ceilingShortSeconds = 0;
         _step = null;   // a power test running into a throttle measured nothing useful
+        _perfTrial = null;
         _learner.RecordCeiling(ceiling, _triggerW);
         if (_strategy == Strategy.Efficient) { if (_budgetW > ceiling) ApplyBudget(ceiling); }
         else if (_capW == null || _capW > ceiling) ApplyPowerCap(ceiling, "firmware emergency throttle");
@@ -741,16 +743,17 @@ public sealed partial class GameController : IDisposable
             if (_atBudget.Count > 15) _atBudget.RemoveAt(0);
         }
 
-        // Max performance (Turbo, undervolt, fan boost) only where it can still pay: at the temperature limit, or
-        // at full power when the last measured step up still bought frames. At full power with no gain from the
-        // last step, more power and fan noise buy nothing: stay efficient.
+        // Max performance (no budget, undervolt, steady clocks) is only a candidate at the temperature limit, or at
+        // full power when the last measured step up still bought frames, and even then it is tried and measured
+        // first (A/B/A): it is kept only if it gives more frames. At full power with no gain from the last step,
+        // more power buys nothing: stay efficient.
         if (tight && !loading && _step == null && (atWall || (_budgetW >= MaxBudgetW && _lastUpGained)))
         {
-            if (++_maxedSeconds >= 30)
+            if (++_maxedSeconds >= 10 && DateTime.Now >= _perfNoGainUntil && _atBudget.Count >= 5)
             {
-                SwitchToPerformance(atWall
-                    ? $"it can't hold {target} fps even at the CPU's {_appliedTctl}°C limit"
-                    : $"it still gained frames from every step up to full power and is under {target} fps");
+                StartPerfTrial(atWall
+                    ? $"under {target} fps at the CPU's {_appliedTctl}°C limit"
+                    : $"under {target} fps at full power");
                 return;
             }
         }
@@ -775,9 +778,9 @@ public sealed partial class GameController : IDisposable
             ApplyBudget((int)(_budgetW * 0.94));
             BudgetEvent("action", $"CPU at its {_appliedTctl}°C limit: power trimmed to {_budgetW} W for steadier frames");
         }
-        else if (tight && !loading && !atWall && _tightSeconds >= 3 && since >= SettleSeconds)
+        else if (tight && !loading && _tightSeconds >= 3 && since >= SettleSeconds)
         {
-            PowerSearch(fps, low, target);
+            PowerSearch(fps, low, target, atWall);   // at the temperature limit only a step down can be worth testing
         }
         else if (comfy && _comfySeconds >= 5 && since >= 4 && _budgetW > _config.MinPowerCapW)
         {
@@ -860,14 +863,16 @@ public sealed partial class GameController : IDisposable
         _kneeUntil = DateTime.MinValue;
         _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);   // no cuts in the first minutes of a session
         _lastUpGained = true;
+        _perfTrial = null;
+        _perfNoGainUntil = DateTime.MinValue;
     }
 
-    private void PowerSearch(double fps, double low, int target)
+    private void PowerSearch(double fps, double low, int target, bool atWall)
     {
         if (_atBudget.Count < 5) return;   // no settled baseline at this budget yet
         double baseFps = _atBudget.Average(x => x.Fps), baseLow = _atBudget.Average(x => x.Low);
 
-        if (_budgetW < MaxBudgetW && !KneeHolds)
+        if (_budgetW < MaxBudgetW && !KneeHolds && !atWall)
         {
             // If an on-target probe just went below what the game needs, keep away from that budget for a while.
             if (_lastStepWasProbe)
@@ -977,13 +982,114 @@ public sealed partial class GameController : IDisposable
         }
     }
 
-    private void SwitchToPerformance(string why)
+    // ---------- max-performance trial ----------
+    // Max performance used to switch on after 30 s under the target at the temperature limit and then usually stayed
+    // all session (BF6 rarely gets back above 58 fps with good lows), whether or not it bought frames. Now it is
+    // tried like any power step: baseline in efficient mode (A), max performance once the undervolt is on (B), efficient
+    // again (A), kept only if B beat the A average by +3 % FPS or +5 % 1% low (or +10 % FPS at once). If not, it is
+    // re-tried after 2 minutes, since scenes change. Trying it costs no frames: A is where the game was anyway.
+    private sealed class PerfTrial
+    {
+        public int FromBudgetW;
+        public double BaseFps, BaseLow;
+        public bool Rechecking;
+        public DateTime PhaseStarted = DateTime.Now;
+        public readonly List<(double Fps, double Low)> B = new(), A2 = new();
+    }
+    private PerfTrial? _perfTrial;
+    private DateTime _perfNoGainUntil = DateTime.MinValue;
+    private const int PerfWarmupMaxSeconds = 15, PerfRetrySeconds = 120;
+
+    private void StartPerfTrial(string why)
+    {
+        _perfTrial = new PerfTrial
+        {
+            FromBudgetW = _budgetW,
+            BaseFps = _atBudget.Average(x => x.Fps),
+            BaseLow = _atBudget.Average(x => x.Low),
+        };
+        _maxedSeconds = 0;
+        SwitchToPerformance(why, trial: true);
+        Log.Write($"Max-performance trial: {why}, baseline {_perfTrial.BaseFps:F1} fps / low {_perfTrial.BaseLow:F1} at {_budgetW} W");
+    }
+
+    private void UpdatePerfTrial()
+    {
+        var tr = _perfTrial!;
+        double phase = (DateTime.Now - tr.PhaseStarted).TotalSeconds;
+        bool measurable = _gameForeground && _fpsAvg is double fps0 && fps0 >= _config.TargetFps * 0.5 && _fpsLow != null;
+        if (phase > 60)
+        {
+            // Loading screens or tabbing out: no conclusion. Back to efficient, try again later.
+            _perfTrial = null;
+            if (_strategy == Strategy.Performance) ReturnToEfficient(tr.FromBudgetW);
+            _perfNoGainUntil = DateTime.Now.AddSeconds(60);
+            Log.Write("Max-performance trial abandoned: not enough frames to measure");
+            return;
+        }
+
+        if (!tr.Rechecking)
+        {
+            // Let max performance take full effect: the undervolt needs 10 s of heavy load.
+            bool warm = phase >= SettleSeconds && (_phase == Phase.GameUndervolted || phase >= PerfWarmupMaxSeconds);
+            if (warm && measurable) tr.B.Add((_fpsAvg!.Value, _fpsLow!.Value));
+            if (tr.B.Count < MeasureSeconds) return;
+            double fb = tr.B.Average(x => x.Fps);
+            if ((fb - tr.BaseFps) / Math.Max(1, tr.BaseFps) >= ClearGain) { FinishPerfTrial(keep: true, fb, tr.B.Average(x => x.Low)); return; }
+            tr.Rechecking = true;
+            tr.PhaseStarted = DateTime.Now;
+            ReturnToEfficient(tr.FromBudgetW);
+            return;
+        }
+
+        if (phase >= SettleSeconds && measurable) tr.A2.Add((_fpsAvg!.Value, _fpsLow!.Value));
+        if (tr.A2.Count < MeasureSeconds) return;
+        tr.BaseFps = (tr.BaseFps + tr.A2.Average(x => x.Fps)) / 2;
+        tr.BaseLow = (tr.BaseLow + tr.A2.Average(x => x.Low)) / 2;
+        double f = tr.B.Average(x => x.Fps), l = tr.B.Average(x => x.Low);
+        bool keep = (f - tr.BaseFps) / Math.Max(1, tr.BaseFps) >= UpKeepGain || (l - tr.BaseLow) / Math.Max(1, tr.BaseLow) >= UpKeepLowGain;
+        FinishPerfTrial(keep, f, l);
+    }
+
+    private void FinishPerfTrial(bool keep, double f, double l)
+    {
+        var tr = _perfTrial!;
+        _perfTrial = null;
+        Log.Write($"Max-performance trial: fps {tr.BaseFps:F1} -> {f:F1}, low {tr.BaseLow:F1} -> {l:F1} -> {(keep ? "kept" : "not worth it")}");
+        if (keep)
+        {
+            if (_strategy != Strategy.Performance) SwitchToPerformance("it gave more frames", trial: true);
+            AddEvent("warn", $"{ActiveGame}: max performance gave more frames ({tr.BaseFps:F0} -> {f:F0} fps, 1% low {tr.BaseLow:F0} -> {l:F0}). Keeping Turbo, undervolt and steady clocks.");
+        }
+        else
+        {
+            if (_strategy == Strategy.Performance) ReturnToEfficient(tr.FromBudgetW);
+            _perfNoGainUntil = DateTime.Now.AddSeconds(PerfRetrySeconds);
+            _atBudget.Clear(); _atBudget.AddRange(tr.A2);
+            AddEvent("good", $"{ActiveGame}: max performance gave {f:F0} fps vs {tr.BaseFps:F0} without it: staying at {_budgetW} W ({ModeName(_currentMode)}), trying again in 2 minutes");
+        }
+    }
+
+    /// <summary>Back to the efficient controller at the given budget, without the "frames to spare" event.</summary>
+    private void ReturnToEfficient(int budgetW)
+    {
+        _strategy = Strategy.Efficient;
+        _tightSeconds = _comfySeconds = _maxedSeconds = _onTargetSeconds = _recoverSeconds = 0;
+        _lastStepWasProbe = false;
+        _step = null;
+        ApplyBudget(budgetW);
+        if (_currentMode != ModeForBudget(_budgetW)) { _acpi.SetPerformanceMode(ModeForBudget(_budgetW)); _currentMode = ModeForBudget(_budgetW); _coolingBoost = false; }
+        if (_budgetW >= MaxBudgetW && _capW != null) RemovePowerCap(null);
+    }
+
+    private void SwitchToPerformance(string why, bool trial = false)
     {
         _strategy = Strategy.Performance;
         if (_currentMode != AsusAcpi.ModeTurbo) { _acpi.SetPerformanceMode(AsusAcpi.ModeTurbo); _currentMode = AsusAcpi.ModeTurbo; _coolingBoost = false; }
         if (_capW != null) RemovePowerCap(null);
         _recoverSeconds = 0;
-        AddEvent("warn", $"{ActiveGame}: {why}. Max performance: Turbo, undervolt, fans and steady clocks.");
+        if (trial) BudgetEvent("action", $"{ActiveGame}: {why}. Testing whether max performance gives more frames.");
+        else AddEvent("warn", $"{ActiveGame}: {why}. Max performance: Turbo, undervolt, fans and steady clocks.");
     }
 
     /// <summary>
@@ -1350,6 +1456,11 @@ public sealed partial class GameController : IDisposable
             {
                 SetHealth(Health.Optimal, _capW != null ? "Steady speed" : "Full speed",
                     $"{fps:F0} fps (1% low {low:F0}). This game needs max performance to stay above {target}.");
+            }
+            else if (_perfTrial != null)
+            {
+                SetHealth(Health.Watch, "Testing power",
+                    $"{fps:F0} fps (1% low {low:F0}), under your {target} fps target: measuring whether max performance (undervolt, no power budget) gives more frames than {_perfTrial.FromBudgetW} W in efficient mode.");
             }
             else if (_strategy == Strategy.Efficient)
             {
