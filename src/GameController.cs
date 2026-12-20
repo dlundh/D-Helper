@@ -382,12 +382,17 @@ public sealed partial class GameController : IDisposable
 
         // Start efficient: from the budget learned for this game, or from full power and work down.
         _strategy = Strategy.Efficient;
+        // Start at full power (within any throttle ceiling), not at the learned budget: PoE2 on 2026-12-19 started at a
+        // learned 90 W, was under target 93 % of the time there, and needed 3.5 minutes of tests to get up to 110 W.
+        // No power is cut in the first 5 minutes anyway; then the first step down may jump straight to the learned
+        // budget, and is kept only if the frames hold.
         int? learnedBudget = _learner.EfficientStart(game);
-        _budgetW = Math.Clamp(learnedBudget ?? _origSlowW, _config.MinPowerCapW, _origSlowW);
+        _learnedStartW = learnedBudget;
+        _budgetW = MaxBudgetW;
         ApplyBudget(_budgetW);
         Log.Write($"Game mode: {game} started -> efficient, budget {_budgetW} W, Tctl target {_config.GameTempTarget}°C");
         AddEvent("action", learnedBudget != null
-            ? $"{game} detected: starting at the {_budgetW} W it needed last time, aiming for {_config.TargetFps}+ fps"
+            ? $"{game} detected: starting at full power ({_budgetW} W), aiming for {_config.TargetFps}+ fps; {learnedBudget} W was enough last time and will be tested after 5 minutes"
             : $"{game} detected: aiming for {_config.TargetFps}+ fps with as little power as possible");
         _phase = Phase.GameIdle;
     }
@@ -850,8 +855,10 @@ public sealed partial class GameController : IDisposable
     // vs 27-33 % at 95-104 W. So: retry up after 1 minute on easy evidence, try down every 5 minutes on strict.
     private const int SettleSeconds = 3, MeasureSeconds = 8, StepTimeoutSeconds = 60, KneeHoldSeconds = 60, DownTrySeconds = 300;
     // A jump this big from B alone is far above the scene noise: keep it without re-measuring A (quick start).
-    private const double ClearGain = 0.10;
+    private const double ClearGain = 0.10, ClearLowGain = 0.20;
     private const double UpKeepGain = 0.03, UpKeepLowGain = 0.05, DownMaxLoss = 0.02, DownMaxLowLoss = 0.03;
+
+    private int? _learnedStartW;
 
     private bool KneeHolds => _kneeW is int k && DateTime.Now < _kneeUntil && _budgetW >= k;
 
@@ -889,8 +896,10 @@ public sealed partial class GameController : IDisposable
         else if (DateTime.Now >= _nextDownTry && _budgetW > _config.MinPowerCapW)
         {
             // At the knee or at full power and still short: check whether less power gives the same frames.
-            StartStep(Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.90)), baseFps, baseLow,
-                $"FPS {baseFps:F0} at {_budgetW} W: testing whether less power gives the same");
+            // The first step down may go straight to what was enough last session; after that, 10 % at a time.
+            int down = Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.90));
+            if (_learnedStartW is int ls && ls < down) { down = Math.Max(_config.MinPowerCapW, ls); _learnedStartW = null; }
+            StartStep(down, baseFps, baseLow, $"FPS {baseFps:F0} at {_budgetW} W: testing whether {down} W gives the same");
         }
     }
 
@@ -922,7 +931,8 @@ public sealed partial class GameController : IDisposable
             return;
         }
         double f = st.Samples.Average(x => x.Fps), l = st.Samples.Average(x => x.Low);
-        bool clearGain = st.Up && (f - st.BaseFps) / Math.Max(1, st.BaseFps) >= ClearGain;
+        // At a frame cap FPS can't rise, only the 1% lows can: a big jump there is just as clear.
+        bool clearGain = st.Up && ((f - st.BaseFps) / Math.Max(1, st.BaseFps) >= ClearGain || (l - st.BaseLow) / Math.Max(1, st.BaseLow) >= ClearLowGain);
         if (!st.Rechecking && !clearGain)
         {
             // B measured: go back to A and measure it again, so drift in the scene cancels out.
