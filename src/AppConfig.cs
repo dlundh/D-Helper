@@ -27,6 +27,7 @@ public sealed class AppConfig
     public int MinPowerCapW { get; set; } = 25;     // never cap below this
     public int TargetFps { get; set; } = 60;        // one goal for every game: hold this with the least power
     public bool FanBoost { get; set; } = false;     // opt-in: max-cooling fan curve near the CPU limit (loud)
+    public bool QuietFans { get; set; } = true;     // Turbo in a game with lots of headroom: gentler fan curve than the firmware's
     public bool DesktopSaver { get; set; } = true;  // no game running: Silent mode (Balanced only during sustained heavy work)
 
     // Heat guard (any program): max fans at GpuHotC, Silent (lower CPU + GPU power) at GpuCriticalC. GPU temperature

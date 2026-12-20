@@ -123,6 +123,16 @@ public sealed partial class GameController : IDisposable
     // Aggressive cooling curve (temps °C then duty %), used when the CPU nears the target.
     private static readonly byte[] BoostCurve = { 30, 45, 55, 62, 68, 74, 80, 86, 25, 40, 55, 70, 85, 100, 100, 100 };
 
+    // Quiet curve for Turbo while there is plenty of thermal headroom. The firmware's Turbo curve runs the fans at
+    // their maximum (~6300 rpm) from ~77 °C, 15 °C below the limit (PoE2, 2026-12-19). This one ramps gently
+    // (55 % at 80 °C) and still reaches 100 % at 93 °C, so it settles a few degrees hotter instead of running flat out.
+    private static readonly byte[] QuietCurve = { 50, 60, 68, 74, 80, 85, 89, 93, 20, 28, 36, 45, 55, 70, 88, 100 };
+    private const int QuietEnterMarginC = 12, QuietExitMarginC = 4, QuietEnterSeconds = 30, QuietExitSeconds = 3;
+    private const int QuietGpuEnterMarginC = 10, QuietGpuExitMarginC = 5, QuietRetrySeconds = 180, QuietReassertSeconds = 15;
+    private bool _quietFans;
+    private int _quietOkSeconds, _quietHotSeconds;
+    private DateTime _quietCurveAt, _quietRetryAt;
+
     public GameController(AsusAcpi acpi, RyzenSmu smu, AppConfig config)
     {
         _acpi = acpi;
@@ -267,7 +277,7 @@ public sealed partial class GameController : IDisposable
                     ApplyLiveChanges();
                     UpdateHardThrottleGuard();
                     UpdateUndervoltGate();
-                    if (!GuardHolding) UpdateCooling();
+                    if (!GuardHolding) UpdateCooling(); else StopQuietFans("heat guard", restoreCurve: false);
                     // During a firmware hard throttle every reading is meaningless (0.4 GHz, single-digit FPS): hold.
                     // While the heat guard holds Silent, power controllers would only fight it: hold too.
                     if (Collapsed || GuardHolding) { }
@@ -279,7 +289,7 @@ public sealed partial class GameController : IDisposable
                     WriteCsv();
                     string fps = _fpsAvg is double f ? $"{f:F0} fps · " : "";
                     string uv = _phase == Phase.GameUndervolted ? $"undervolt {_appliedUv} on" : "undervolt waiting for load";
-                    SetPhase(_phase, $"{ActiveGame} · {fps}{uv}{(_coolingBoost ? " · fan boost" : "")}");
+                    SetPhase(_phase, $"{ActiveGame} · {fps}{uv}{(_coolingBoost ? " · fan boost" : _quietFans ? " · quiet fans" : "")}");
                 }
             }
 
@@ -376,6 +386,9 @@ public sealed partial class GameController : IDisposable
         _lastStepWasProbe = false;
         _peakClockMhz = 0;
         _coolingBoost = false;
+        _quietFans = false;
+        _quietOkSeconds = _quietHotSeconds = 0;
+        _quietRetryAt = DateTime.MinValue;
         _currentMode = -1;
         _fpsAvg = _fpsLow = null;
         OpenCsv(game);
@@ -417,6 +430,7 @@ public sealed partial class GameController : IDisposable
         if (_config.DesktopSaver) { _acpi.SetPerformanceMode(AsusAcpi.ModeSilent); _desktopMode = AsusAcpi.ModeSilent; _lastDesktopEventMode = -1; }
         else _acpi.SetPerformanceMode(_modeBeforeGame >= 0 ? _modeBeforeGame : _config.PerformanceMode);
         _coolingBoost = false;
+        _quietFans = false;
         _csv?.Dispose();
         _csv = null;
         Log.Write($"Game mode: {reason} -> restored mode {_modeBeforeGame}, Tctl {_originalTctlLimit}°C");
@@ -553,6 +567,60 @@ public sealed partial class GameController : IDisposable
             _coolingBoost = false;
             AddEvent("info", _config.FanBoost ? $"Cooled to {t.TctlValue:F0}°C: fans back to the normal curve" : "Fan boost turned off: fans back to the normal curve");
         }
+        UpdateQuietFans(t);
+    }
+
+    /// <summary>
+    /// Quiet fans: in Turbo with plenty of headroom (CPU 12 °C under its limit, GPU 10 °C under its hot mark, for 30 s),
+    /// use <see cref="QuietCurve"/> instead of the firmware's flat-out Turbo curve. Hands back to the firmware curve
+    /// when the CPU gets within 4 °C of its limit or the GPU within 5 °C of hot, and waits 3 minutes before trying again.
+    /// </summary>
+    private void UpdateQuietFans(RyzenSmu.Telemetry t)
+    {
+        float? gpu = LastGpu?.TempC;
+        bool turbo = _currentMode == AsusAcpi.ModeTurbo;
+        bool guardFree = Guard == GuardState.Normal;   // the heat guard's own curve wins
+        bool allowed = _config.QuietFans && turbo && !_coolingBoost && guardFree;
+        bool cpuHot = t.TctlValue >= _appliedTctl - QuietExitMarginC || t.ThermalLimited;
+        bool gpuHot = gpu is float g && g >= _config.GpuHotC - QuietGpuExitMarginC;
+
+        if (_quietFans)
+        {
+            _quietHotSeconds = cpuHot || gpuHot ? _quietHotSeconds + 1 : 0;
+            if (!allowed || _quietHotSeconds >= QuietExitSeconds)
+            {
+                string why = !allowed ? (_coolingBoost ? "fan boost" : !guardFree ? "heat guard" : !_config.QuietFans ? "turned off" : "left Turbo")
+                    : cpuHot ? $"CPU at {t.TctlValue:F0}°C" : $"GPU at {gpu:F0}°C";
+                StopQuietFans(why, restoreCurve: turbo && !_coolingBoost && guardFree);
+                if (allowed) _quietRetryAt = DateTime.Now.AddSeconds(QuietRetrySeconds);
+            }
+            else if (_currentMode == AsusAcpi.ModeTurbo && (DateTime.Now - _quietCurveAt).TotalSeconds >= QuietReassertSeconds)
+            {
+                _acpi.SetFanCurves(QuietCurve);   // a mode switch elsewhere resets the curve: put it back regularly
+                _quietCurveAt = DateTime.Now;
+            }
+            return;
+        }
+
+        bool cool = t.TctlValue < _appliedTctl - QuietEnterMarginC && (gpu is not float g2 || g2 < _config.GpuHotC - QuietGpuEnterMarginC);
+        _quietOkSeconds = allowed && cool ? _quietOkSeconds + 1 : 0;
+        if (_quietOkSeconds >= QuietEnterSeconds && DateTime.Now >= _quietRetryAt)
+        {
+            _acpi.SetFanCurves(QuietCurve);
+            _quietFans = true;
+            _quietCurveAt = DateTime.Now;
+            _quietHotSeconds = 0;
+            AddEvent("action", $"Quiet fans: CPU {t.TctlValue:F0}°C{(gpu is float g3 ? $", GPU {g3:F0}°C" : "")}, plenty of headroom");
+        }
+    }
+
+    private void StopQuietFans(string why, bool restoreCurve)
+    {
+        if (!_quietFans) return;
+        _quietFans = false;
+        _quietOkSeconds = _quietHotSeconds = 0;
+        if (restoreCurve) _acpi.SetPerformanceMode(_currentMode >= 0 ? _currentMode : AsusAcpi.ModeTurbo); // restores the firmware curve
+        AddEvent("info", $"Quiet fans off ({why}): fans back to the normal curve");
     }
 
     // ---------- Efficiency: hold the FPS target with the least power ----------
@@ -1405,6 +1473,7 @@ public sealed partial class GameController : IDisposable
     private void BoostFans(string why)
     {
         if (_coolingBoost || !_config.FanBoost) return; // opt-in: otherwise fans follow the mode's own curve
+        _quietFans = false;   // the boost curve replaces the quiet one
         _acpi.SetFanCurves(BoostCurve);
         _coolingBoost = true;
         AddEvent("action", $"Fans boosted ({why})");
@@ -1638,7 +1707,7 @@ public sealed partial class GameController : IDisposable
         {
             string path = Path.Combine(AppConfig.Folder, $"session-{DateTime.Now:yyyyMMdd-HHmmss}-{Path.GetFileNameWithoutExtension(game)}.csv");
             _csv = new StreamWriter(path) { AutoFlush = true };
-            _csv.WriteLine("time,cpu_load,clock_mhz,tctl,tctl_limit,stapm_w,slow_w,fast_w,undervolt_on,cooling_boost,fan_cpu_rpm,fan_gpu_rpm,power_cap_w,lag,fps,fps_low,strategy,mode,budget_w,foreground");
+            _csv.WriteLine("time,cpu_load,clock_mhz,tctl,tctl_limit,stapm_w,slow_w,fast_w,undervolt_on,cooling_boost,fan_cpu_rpm,fan_gpu_rpm,power_cap_w,lag,fps,fps_low,strategy,mode,budget_w,foreground,gpu_temp,quiet_fans");
         }
         catch { _csv = null; }
     }
@@ -1653,7 +1722,7 @@ public sealed partial class GameController : IDisposable
             _acpi.GetFanRpm(AsusAcpi.FanCpu), _acpi.GetFanRpm(AsusAcpi.FanGpu),
             _capW?.ToString() ?? "", _lagMark ? 1 : 0,
             _fpsAvg?.ToString("F1") ?? "", _fpsLow?.ToString("F1") ?? "", _strategy, ModeName(_currentMode), _budgetW,
-            _gameForeground ? 1 : 0));
+            _gameForeground ? 1 : 0, LastGpu?.TempC?.ToString("F0") ?? "", _quietFans ? 1 : 0));
         _lagMark = false;
     }
 

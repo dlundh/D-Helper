@@ -355,6 +355,8 @@
             <label class="toggle"><input type="checkbox" id="steadyClocks"><span class="sw"></span>Auto power cap while gaming</label>
             <label class="toggle"><input type="checkbox" id="fanBoost"><span class="sw"></span>Max fans when the CPU hits its limit (loud)</label>
             <div class="note">Off: fans follow the normal Silent / Balanced / Turbo curve.</div>
+            <label class="toggle"><input type="checkbox" id="quietFans"><span class="sw"></span>Quieter fans in games while there's plenty of headroom</label>
+            <div class="note">In Turbo, a gentler curve while the CPU is 12°C under its limit and the GPU is cool. The normal curve comes back the moment either gets hot.</div>
             <div class="note">Felt a stutter? Press <b id="hotkeyHint2">Ctrl+Alt+L</b> in-game. D-Helper records the moment and, if the CPU was at its limit, reacts harder right away.</div>
           </div>
           <div class="ctl">
@@ -605,6 +607,7 @@
     $("safeNote").textContent = `At the desktop and when idle: ${cfg.safeUv}`;
     $("steadyClocks").checked = cfg.steadyClocks;
     $("fanBoost").checked = !!cfg.fanBoost;
+    $("quietFans").checked = !!cfg.quietFans;
     $("heatGuard").checked = cfg.heatGuard !== false;
     $("desktopSaver").checked = cfg.desktopSaver !== false;
     const hk = cfg.hotkey || "unavailable";
@@ -652,6 +655,7 @@
   $("runAtLogin").addEventListener("change", e => send({ cmd: "runAtLogin", value: e.target.checked }));
   $("steadyClocks").addEventListener("change", e => send({ cmd: "steady", value: e.target.checked }));
   $("fanBoost").addEventListener("change", e => send({ cmd: "fanBoost", value: e.target.checked }));
+  $("quietFans").addEventListener("change", e => send({ cmd: "quietFans", value: e.target.checked }));
   $("heatGuard").addEventListener("change", e => send({ cmd: "heatGuard", value: e.target.checked }));
   $("desktopSaver").addEventListener("change", e => send({ cmd: "desktopSaver", value: e.target.checked }));
   $("applyOnStart").addEventListener("change", e => send({ cmd: "applyOnStart", value: e.target.checked }));

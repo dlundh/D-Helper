@@ -131,6 +131,7 @@ public sealed class MainForm : Form
         steadyClocks = _config.SteadyClocks,
         targetFps = _config.TargetFps,
         fanBoost = _config.FanBoost,
+        quietFans = _config.QuietFans,
         desktopSaver = _config.DesktopSaver,
         heatGuard = _config.HeatGuard,
         hotkey = _hotkeyRegistered ? "Ctrl+Alt+L" : null,
@@ -213,6 +214,7 @@ public sealed class MainForm : Form
                 case "gameTarget": _config.GameTempTarget = Math.Clamp(Int(), 75, 100); _config.Save(); break;
                 case "steady": _config.SteadyClocks = Bool(); _config.Save(); break;
                 case "fanBoost": _config.FanBoost = Bool(); _config.Save(); break;
+                case "quietFans": _config.QuietFans = Bool(); _config.Save(); break;
                 case "targetFps": _config.TargetFps = Math.Clamp(Int(), 30, 240); _config.Save(); break;
                 case "lag": ReportLag(); break;
                 case "resetLearning": _game.Learner.Reset(); Post(new { type = "toast", text = "Learning reset: D-Helper will learn each game again." }); break;
