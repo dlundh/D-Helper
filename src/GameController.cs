@@ -412,7 +412,6 @@ public sealed partial class GameController : IDisposable
         _onTargetSeconds = _probeFloorW = 0;
         _loadHistory.Clear();
         _lowFpsSeconds = 0;
-        _gpuDownRetry = DateTime.MinValue;
         ResetPowerSearch();
         _probeFloorUntil = DateTime.MinValue;
         _lastStepWasProbe = false;
@@ -794,13 +793,18 @@ public sealed partial class GameController : IDisposable
         _lastBudgetChange = DateTime.Now;
     }
 
-    // GPU-bound = GPU busy (>= 90 % over the last 10 s) while the CPU isn't (< 60 %). More CPU power can't add frames
-    // then, and on this laptop it costs the GPU power and cooling. Only in-game (foreground) seconds count.
+    // GPU-bound = GPU busy (>= 90 % over the last 10 s) while the CPU isn't (< 60 %). Only used to explain a lag report.
+    // It must not steer power: a GPU-bound rule that blocked steps up and forced steps down (2026-12-25) held Kingdom
+    // Come at 75-89 W although 88 -> 99 W had measurably bought frames (48 -> 56 fps, GPU 98 % busy). Budget steps also
+    // switch the performance mode, which sets the GPU's power, so only a measurement can tell.
     private readonly Queue<(int Gpu, int Cpu)> _loadHistory = new();
     private const int GpuBoundGpuPct = 90, GpuBoundCpuPct = 60, GpuBoundWindow = 10;
     private double GpuLoadAvg => _loadHistory.Count == 0 ? 0 : _loadHistory.Average(x => x.Gpu);
     private bool GpuBound => _loadHistory.Count >= GpuBoundWindow / 2
         && GpuLoadAvg >= GpuBoundGpuPct && _loadHistory.Average(x => x.Cpu) < GpuBoundCpuPct;
+
+    private DateTime _foregroundSince = DateTime.MinValue;
+    private const int ForegroundSettleSeconds = 4;
 
     private void TrackLoads()
     {
@@ -814,7 +818,11 @@ public sealed partial class GameController : IDisposable
         GetWindowThreadProcessId(GetForegroundWindow(), out uint fg);
         bool wasForeground = _gameForeground;
         _gameForeground = _gamePid > 0 && fg == (uint)_gamePid;
-        if (_gameForeground && !wasForeground && _gamePid > 0) _fps.Reset(_gamePid); // drop background frames
+        if (_gameForeground && !wasForeground && _gamePid > 0)
+        {
+            _fps.Reset(_gamePid); // drop background frames
+            _foregroundSince = DateTime.Now;
+        }
         var s = _gamePid > 0 ? _fps.Get(_gamePid) : null;
         _fpsAvg = s?.Fps;
         _fpsLow = s?.Low;
@@ -825,10 +833,12 @@ public sealed partial class GameController : IDisposable
     {
         var t = LastTelemetry;
         int target = _config.TargetFps;
-        if (!_gameForeground)
+        if (!_gameForeground || (DateTime.Now - _foregroundSince).TotalSeconds < ForegroundSettleSeconds)
         {
-            // Tabbed out: the game's own background frame limiter says nothing about performance. Hold.
+            // Tabbed out: the game's own background frame limiter says nothing about performance. Hold, also for the
+            // first seconds back (the FPS average restarts from a few frames), and stop a running test's clock.
             _tightSeconds = _comfySeconds = _maxedSeconds = 0;
+            if (_step != null) _step.Started = _step.Started.AddSeconds(1);
             return;
         }
         if (_fpsAvg is not double fps || _fpsLow is not double low)
@@ -850,7 +860,8 @@ public sealed partial class GameController : IDisposable
         // Loading screens and cut scenes draw a handful of frames whatever the power: not a sign of struggling.
         // But only for 30 s: DOOM ran at ~23 fps for minutes (2026-12-25) and "loading" froze every correction.
         _lowFpsSeconds = fps < target * 0.5 ? _lowFpsSeconds + 1 : 0;
-        bool loading = fps < target * 0.5 && _lowFpsSeconds < 30;
+        // Menus are the opposite: Kingdom Come's draws 1100+ fps. Neither says anything about power, so neither is measured.
+        bool loading = (fps < target * 0.5 && _lowFpsSeconds < 30) || fps > target * 4;
         _tightSeconds = tight ? _tightSeconds + 1 : 0;
         _comfySeconds = comfy ? _comfySeconds + 1 : 0;
         _onTargetSeconds = onTarget ? _onTargetSeconds + 1 : 0;
@@ -869,8 +880,7 @@ public sealed partial class GameController : IDisposable
         // full power when the last measured step up still bought frames, and even then it is tried and measured
         // first (A/B/A): it is kept only if it gives more frames. At full power with no gain from the last step,
         // more power buys nothing: stay efficient.
-        // Not when GPU-bound: max performance is more CPU power, which can't add frames there.
-        if (tight && !loading && _step == null && !GpuBound && (atWall || (_budgetW >= MaxBudgetW && _lastUpGained)))
+        if (tight && !loading && _step == null && (atWall || (_budgetW >= MaxBudgetW && _lastUpGained)))
         {
             if (++_maxedSeconds >= 10 && DateTime.Now >= _perfNoGainUntil && _atBudget.Count >= 5)
             {
@@ -972,13 +982,13 @@ public sealed partial class GameController : IDisposable
     // ratcheted down 98 -> 88 -> 83 W, where the 1% lows sat under target 100 % of the time for 5-6 minutes,
     // vs 27-33 % at 95-104 W. So: retry up after 1 minute on easy evidence, try down every 5 minutes on strict.
     private const int SettleSeconds = 3, MeasureSeconds = 8, StepTimeoutSeconds = 60, KneeHoldSeconds = 60, DownTrySeconds = 300;
+    private const double MaxPlausibleRatio = 1.5;
     // A jump this big from B alone is far above the scene noise: keep it without re-measuring A (quick start).
     private const double ClearGain = 0.10, ClearLowGain = 0.20;
     private const double UpKeepGain = 0.03, UpKeepLowGain = 0.05, DownMaxLoss = 0.02, DownMaxLowLoss = 0.03;
 
     private int? _learnedStartW;
     private int _lowFpsSeconds;
-    private DateTime _gpuDownRetry = DateTime.MinValue;
 
     private bool KneeHolds => _kneeW is int k && DateTime.Now < _kneeUntil && _budgetW >= k;
 
@@ -999,18 +1009,7 @@ public sealed partial class GameController : IDisposable
         if (_atBudget.Count < 5) return;   // no settled baseline at this budget yet
         double baseFps = _atBudget.Average(x => x.Fps), baseLow = _atBudget.Average(x => x.Low);
 
-        // GPU-bound with the CPU at its temperature limit: the CPU's heat and power come out of the GPU's share, so
-        // test less CPU power now instead of waiting the usual 5 minutes. A step that costs frames is undone.
-        // (Temperature only, not load: in DOOM the CPU sat at 95 °C drawing 110 W at 15-25 % load.)
-        bool cpuHot = LastTelemetry is { } ht && ht.TctlValue >= _appliedTctl - 1;
-        if (GpuBound && cpuHot && _budgetW > _config.MinPowerCapW && DateTime.Now >= _gpuDownRetry)
-        {
-            _lastStepWasProbe = false;
-            _gpuDownRetry = DateTime.Now.AddSeconds(120);
-            StartStep(Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.85)), baseFps, baseLow,
-                $"FPS {baseFps:F0}, GPU-bound ({GpuLoadAvg:F0}% busy) with the CPU at its limit: testing less CPU power");
-        }
-        else if (_budgetW < MaxBudgetW && !KneeHolds && !atWall && !GpuBound)
+        if (_budgetW < MaxBudgetW && !KneeHolds && !atWall)
         {
             // If an on-target probe just went below what the game needs, keep away from that budget for a while.
             if (_lastStepWasProbe)
@@ -1076,6 +1075,17 @@ public sealed partial class GameController : IDisposable
         {
             st.BaseFps = (st.BaseFps + st.Recheck.Average(x => x.Fps)) / 2;
             st.BaseLow = (st.BaseLow + st.Recheck.Average(x => x.Low)) / 2;
+        }
+        // A 10-25 % power step can't change FPS by half: a menu or loading screen got into the measurement. (Kingdom Come,
+        // 2026-12-26: "43 -> 301 fps" at 75 W was kept and left the game at 34 fps.) No conclusion: undo the step.
+        if (f > st.BaseFps * MaxPlausibleRatio)
+        {
+            _step = null;
+            ApplyBudget(st.FromW);
+            _atBudget.Clear();
+            if (!st.Up) _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);
+            Log.Write($"Power step {st.FromW} -> {st.ToW} W discarded: fps {st.BaseFps:F1} -> {f:F1} is a scene change, not power");
+            return;
         }
         double gain = (f - st.BaseFps) / Math.Max(1, st.BaseFps), lowGain = (l - st.BaseLow) / Math.Max(1, st.BaseLow);
         _step = null;
@@ -1507,38 +1517,33 @@ public sealed partial class GameController : IDisposable
                     (_ceilingW is int cw ? $"{ActiveGame} is now kept at {cw} W or less so it doesn't happen again. " : "") +
                     "The firmware releases the CPU by itself after about a minute.";
             }
-            else if (gaming && _strategy == Strategy.Efficient && GpuBound)
-            {
-                // GPU-bound: more CPU power only takes power and cooling from the GPU, which shares both with the CPU
-                // on this laptop. (DOOM: The Dark Ages, 2026-12-25: GPU 93-100 % busy, CPU 20-30 %; Lag raised the CPU
-                // to 110-116 W at 95 °C and FPS fell from ~38 to ~23, the GPU heating to 80 °C.)
-                string gpuFacts = $"GPU {GpuLoadAvg:F0}% busy{(LastGpu?.TempC is float gc ? $" at {gc:F0}°C" : "")}";
-                if (atWall && _step == null && _budgetW > _config.MinPowerCapW)
-                {
-                    int down = Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.85));
-                    StartStep(down, _fpsAvg ?? 0, _fpsLow ?? 0, "lag reported while GPU-bound with the CPU at its limit");
-                    verdict = $"The GPU is the limit ({gpuFacts}), not the CPU ({facts}). The CPU is at its temperature limit and shares cooling " +
-                        $"and power with the GPU, so D-Helper is testing less CPU power ({_budgetW} W) to give the GPU room. For more frames, lower the heaviest graphics settings.";
-                }
-                else
-                    verdict = $"The GPU is the limit ({gpuFacts}), not the CPU ({facts}). More CPU power would take power and cooling from the GPU, " +
-                        "so D-Helper leaves it. For more frames, lower the heaviest graphics settings or the resolution scale.";
-            }
             else if (gaming && _strategy == Strategy.Efficient)
             {
-                // Saving power may have been too aggressive for this moment: test a clear step up, measured like any other
-                // power step, so it is undone if it buys nothing (it used to stay on whatever it did).
+                // Test a clear step up, measured like any other power step. A running test of LESS power is likely the
+                // cause of the lag: drop it first. Its baseline, or the last settled one, is what more power has to beat;
+                // the current reading may be the game's background limiter (the button is on the dashboard).
                 _comfySeconds = 0;
-                if (_step == null && _budgetW < MaxBudgetW)
+                double bf = _lastFgFps ?? 0, bl = _lastFgLow ?? 0;
+                if (_atBudget.Count >= 3) { bf = _atBudget.Average(x => x.Fps); bl = _atBudget.Average(x => x.Low); }
+                string head = (_lastFgFps is double lf ? $"{lf:F0} fps in game, " : "") + facts;
+                string gpuNote = GpuBound ? $" The GPU is {GpuLoadAvg:F0}% busy, so lighter graphics settings would help most." : "";
+                if (_step is { Up: false } down)
                 {
-                    double bf = _atBudget.Count >= 3 ? _atBudget.Average(x => x.Fps) : _fpsAvg ?? 0;
-                    double bl = _atBudget.Count >= 3 ? _atBudget.Average(x => x.Low) : _fpsLow ?? 0;
+                    bf = down.BaseFps; bl = down.BaseLow;
+                    _step = null;
+                    ApplyBudget(down.FromW);
+                    Log.Write($"Power step {down.FromW} -> {down.ToW} W cancelled: lag reported");
+                }
+                _nextDownTry = DateTime.Now.AddSeconds(2 * DownTrySeconds);   // no cuts for a while after a lag report
+                if (_step != null || _perfTrial != null)
+                    verdict = $"{head}. A test of more power is already running.{gpuNote}";
+                else if (_budgetW < MaxBudgetW)
+                {
                     StartStep(Math.Min(MaxBudgetW, (int)(_budgetW * 1.25) + 5), bf, bl, "lag reported");
-                    verdict = $"{(_fpsAvg is double f ? $"{f:F0} fps, " : "")}{facts}. Responding: testing more power ({_budgetW} W, {ModeName(_currentMode)}); kept only if it buys frames.";
+                    verdict = $"{head}. Responding: power raised to {_budgetW} W ({ModeName(_currentMode)}), kept if it buys frames.{gpuNote}";
                 }
                 else
-                    verdict = $"{(_fpsAvg is double f ? $"{f:F0} fps, " : "")}{facts}. " +
-                        (_step != null ? "A power test is already running." : "Already at full power: more can't help.");
+                    verdict = $"{head}. Already at full power ({_budgetW} W).{gpuNote}";
             }
             else if (gaming && ownCapHolding && LastCpuLoad >= GamingLoadPct)
             {
