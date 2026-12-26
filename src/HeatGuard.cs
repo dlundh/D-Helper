@@ -60,7 +60,11 @@ public sealed partial class GameController
         bool gpuCrit = gpu >= _config.GpuCriticalC;
         // Calm mirrors the triggers. The CPU must not block it just for sitting at its limit at light load: on this
         // G513QY it idles at its 90 °C Silent limit (15 % load, max fans; 2026-12-15), the firmware holding it there.
-        bool calm = (gpu == null || gpu < _config.GpuHotC - 10) && !cpuHot;
+        // The GPU's 10 °C margin only applies once the GPU itself got hot in this episode. A guard the CPU set off must
+        // not be held by a GPU that never reached its hot mark: DOOM (2026-12-25) touched 95 °C on the CPU once, then
+        // ran 4 minutes on max fans with the CPU at ~81 °C and the GPU at 79-80 °C, never under the 75 °C release line.
+        float gpuRelease = _guardPeakGpu >= _config.GpuHotC ? _config.GpuHotC - 10 : _config.GpuHotC;
+        bool calm = (gpu == null || gpu < gpuRelease) && !cpuHot;
 
         _guardHotSec = gpuHot || cpuHot ? _guardHotSec + 1 : 0;
         _guardCritSec = gpuCrit ? _guardCritSec + 1 : 0;
