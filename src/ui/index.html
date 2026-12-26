@@ -470,6 +470,7 @@
     if (s.game) chips.push(`<span class="chip on"><span class="check">✓</span>${esc(s.game)} running</span>`);
     if (s.game && s.strategy === "Efficient") chips.push(`<span class="chip gold">Efficient · ${esc(s.modeName || "")} · ${s.budgetW} W</span>`);
     if (s.game && s.strategy === "Performance") chips.push(`<span class="chip warn">Max performance</span>`);
+    if (s.game && s.strategy === "Manual") chips.push(`<span class="chip on">Your pick · ${esc(s.modeName || "")}</span>`);
     if (!s.game && s.modeName) chips.push(`<span class="chip on">Desktop saver · ${esc(s.modeName)}</span>`);
     const liveMode = { Silent: 2, Balanced: 0, Turbo: 1 }[s.modeName];
     setOn("modeSeg", "mode", liveMode ?? cfg.mode); // show what the laptop is actually in
@@ -563,7 +564,7 @@
     // learning
     $("learnBox").style.display = s.learningStatus ? "" : "none";
     $("learnText").textContent = s.learningStatus || "";
-    $("learnLabel").textContent = s.strategy === "Efficient" ? "Strategy" : "Learning";
+    $("learnLabel").textContent = s.strategy === "Efficient" || s.strategy === "Manual" ? "Strategy" : "Learning";
     const learned = s.learned || [];
     $("learnedList").innerHTML = learned.length
       ? learned.map(l => `<div class="learned-row"><span><b>${esc(l.game)}</b> · ${l.sessions} session${l.sessions === 1 ? "" : "s"}, ${l.minutes} min</span><span>${l.efficientBudgetW ? `efficient at <b class="gold-text">${l.efficientBudgetW} W</b>` : ""}${l.efficientBudgetW && l.bestCapW ? " · " : ""}${l.bestCapW ? `max-perf cap <b>${l.bestCapW} W</b>` + (l.bestClockMhz ? ` (${(l.bestClockMhz / 1000).toFixed(2)} GHz)` : "") : ""}${!l.efficientBudgetW && !l.bestCapW ? "learning…" : ""}${l.ceilingW ? ` · <span class="warn-text" title="Above this the firmware hard-throttled the CPU">ceiling <b>${l.ceilingW} W</b></span>` : ""}</span></div>`).join("")

@@ -40,7 +40,7 @@ public sealed partial class GameController : IDisposable
         float? GpuTemp, int GpuLoad, string? GpuProcess, string? GpuName, string HeatGuard, int GpuHotC, int GpuCriticalC);
 
     /// <summary>Efficient = hold the FPS target with the least power. Performance = the game needs everything.</summary>
-    public enum Strategy { None, Efficient, Performance }
+    public enum Strategy { None, Efficient, Performance, Manual }   // Manual: the user picked the mode during this game
 
     private readonly AsusAcpi _acpi;
     private readonly RyzenSmu _smu;
@@ -167,7 +167,10 @@ public sealed partial class GameController : IDisposable
                 t?.ThermalLimited == true && LastCpuLoad >= GamingLoadPct, t?.PowerLimited == true && LastCpuLoad >= GamingLoadPct, _clockDrop,
                 _phase == Phase.GameUndervolted, _phase == Phase.GameUndervolted ? _appliedUv : _config.SafeUndervolt,
                 _coolingBoost, _smu.IsReady, _smu.Status,
-                _capW, _lagCount, _phase is Phase.GameIdle or Phase.GameUndervolted ? (_strategy == Strategy.Efficient ? EfficientStatus() : _learner.Status) : "",
+                _capW, _lagCount, _phase is Phase.GameIdle or Phase.GameUndervolted
+                    ? (_strategy == Strategy.Efficient ? EfficientStatus()
+                        : _strategy == Strategy.Manual ? $"Your pick · {ModeName(_currentMode)} · automatic again when {ActiveGame} closes"
+                        : _learner.Status) : "",
                 _fpsAvg, _fpsLow, _config.TargetFps, _strategy.ToString(),
                 _strategy == Strategy.Efficient ? _budgetW : _capW,
                 _strategy == Strategy.Efficient && _origSlowW > 0 && t != null ? Math.Max(0, (int)(_origSlowW - t.SlowValue)) : null,
@@ -274,17 +277,20 @@ public sealed partial class GameController : IDisposable
                 {
                     if (_phase is not (Phase.GameIdle or Phase.GameUndervolted)) EnterGame(game);
                     SampleFps();
-                    ApplyLiveChanges();
+                    bool manual = _strategy == Strategy.Manual;
+                    // Manual: the picked mode's own firmware limits apply, so don't push our CPU limit over them.
+                    if (manual) { if (LastTelemetry is { } mt) _appliedTctl = (int)Math.Round(mt.TctlLimit); }
+                    else ApplyLiveChanges();
                     UpdateHardThrottleGuard();
                     UpdateUndervoltGate();
                     if (!GuardHolding) UpdateCooling(); else StopQuietFans("heat guard", restoreCurve: false);
                     // During a firmware hard throttle every reading is meaningless (0.4 GHz, single-digit FPS): hold.
                     // While the heat guard holds Silent, power controllers would only fight it: hold too.
-                    if (Collapsed || GuardHolding) { }
+                    if (Collapsed || GuardHolding || manual) { }
                     else if (_perfTrial != null) { if (_strategy == Strategy.Performance) UpdatePowerCap(); UpdatePerfTrial(); }
                     else if (_strategy == Strategy.Efficient) UpdateEfficiency();
                     else { UpdatePowerCap(); CheckEfficiencyReturn(); }
-                    if (!Collapsed && !GuardHolding) UpdateCeilingRecovery();
+                    if (!Collapsed && !GuardHolding && !manual) UpdateCeilingRecovery();
                     ReassertCeiling();
                     WriteCsv();
                     string fps = _fpsAvg is double f ? $"{f:F0} fps · " : "";
@@ -316,8 +322,30 @@ public sealed partial class GameController : IDisposable
     private bool _saverPaused;
     private const int DesktopBusyPct = 70, DesktopBusySec = 20, DesktopQuietPct = 25, DesktopQuietSec = 60;
 
-    /// <summary>The user picked a mode by hand: keep it until the next game ends.</summary>
-    public void UserPickedMode() { lock (_tickLock) { _saverPaused = true; _desktopMode = -1; } }
+    /// <summary>
+    /// The user picked a mode by hand: keep it until the next game ends. During a game this used to be undone at
+    /// once: the game controller kept its own mode (shown on the buttons) and re-applied it on fan-curve and heat
+    /// guard changes, so Silent or Balanced could not be chosen (2026-12-25). Now the pick wins for that game.
+    /// </summary>
+    public void UserPickedMode(int mode)
+    {
+        lock (_tickLock)
+        {
+            _saverPaused = true;
+            _desktopMode = -1;
+            if (_phase is not (Phase.GameIdle or Phase.GameUndervolted) || ActiveGame == null) return;
+            _strategy = Strategy.Manual;
+            _perfTrial = null;
+            _step = null;
+            _currentMode = mode;   // everything that restores "the mode in effect" now restores this one
+            _capW = null;          // the mode change rewrote the power limits: the firmware's own apply
+            _coolingBoost = false;
+            StopQuietFans("you picked a mode", restoreCurve: false);
+            RemoveUndervolt();
+            _phase = Phase.GameIdle;
+            AddEvent("action", $"{ModeName(mode)} picked by hand: D-Helper leaves the mode and power to you until {ActiveGame} closes");
+        }
+    }
 
     public void DesktopSaverChanged()
     {
@@ -1213,10 +1241,27 @@ public sealed partial class GameController : IDisposable
         "ApplicationFrameHost", "SearchHost", "StartMenuExperienceHost", "ShellExperienceHost", "TextInputHost", "LockApp",
         "obs64", "steamwebhelper", "EpicGamesLauncher", "Battle.net", "EADesktop", "Spotify", "vlc", "mpc-hc64",
         "PotPlayerMini64", "Microsoft.Photos", "Photos", "WINWORD", "EXCEL", "POWERPNT", "OUTLOOK", "Acrobat", "mstsc",
+        // Full-screen overlays: Snipping Tool's capture overlay drew 20+ fps over the whole screen and became a
+        // "game" that kept Turbo on while it sat in the background (2026-12-25).
+        "SnippingTool", "ScreenClippingHost", "ScreenSketch", "Taskmgr", "ShareX", "Greenshot", "Lightshot",
+        "GameBar", "XboxGameBarWidgets", "Magnify", "PowerToys", "PowerToys.MeasureTool", "PowerToys.ColorPickerUI",
     };
 
+    /// <summary>Windows' own programs (under the Windows folder) are never games.</summary>
+    private static bool IsWindowsProgram(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            string? path = p.MainModule?.FileName;
+            string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            return path != null && win.Length > 0 && path.StartsWith(win + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
     /// <summary>
-    /// A game is the foreground app that covers its screen and keeps presenting frames (>= 20 fps for 5 s).
+    /// A game is the foreground app that covers its screen and keeps presenting frames (>= 20 fps for 10 s), and isn't one of Windows' own programs.
     /// Once found it stays the game until it exits, so alt-tabbing doesn't end the session.
     /// Names in the optional GameExecutables setting are always treated as games.
     /// </summary>
@@ -1257,8 +1302,14 @@ public sealed partial class GameController : IDisposable
             && (_fps.Get(pid)?.Fps ?? 0) >= 20 && CoversScreen(hwnd);
 
         if (!looksLikeGame) { _candidatePid = 0; _candidateSeconds = 0; return null; }
-        if (pid != _candidatePid) { _candidatePid = pid; _candidateSeconds = 0; }
-        if (++_candidateSeconds < 5) return null;
+        if (pid != _candidatePid)
+        {
+            if (IsWindowsProgram(pid)) { _candidatePid = 0; _candidateSeconds = 0; return null; }
+            _candidatePid = pid;
+            _candidateSeconds = 0;
+        }
+        // 10 s of frames (was 5): short full-screen moments like a capture overlay don't count.
+        if (++_candidateSeconds < 10) return null;
         _gamePid = pid;
         return procName + ".exe";
     }
@@ -1437,7 +1488,7 @@ public sealed partial class GameController : IDisposable
             else if (gaming && cpuLimited)
             {
                 BoostFans("lag reported");
-                if (_config.SteadyClocks && t != null)
+                if (_config.SteadyClocks && t != null && _strategy != Strategy.Manual)
                 {
                     int current = _capW ?? (int)Math.Floor(t.SlowValue);
                     int next = Math.Max(_config.MinPowerCapW, current - Math.Max(5, (int)(current * 0.12)));
@@ -1525,7 +1576,13 @@ public sealed partial class GameController : IDisposable
             double low = _fpsLow ?? fps;
             bool onTarget = fps >= target * 0.97 && low >= target * 0.8;
             string watts = t != null ? $"{t.SlowValue:F0} W" : $"{_budgetW} W";
-            if (onTarget && _strategy == Strategy.Efficient)
+            if (_strategy == Strategy.Manual)
+            {
+                SetHealth(onTarget ? Health.Optimal : Health.Watch, $"{ModeName(_currentMode)} (your pick)",
+                    $"{fps:F0} fps (1% low {low:F0}), target {target}+, using {watts}. D-Helper leaves the mode to you until {ActiveGame} closes." +
+                    (onTarget ? "" : " Pick a faster mode for more frames."));
+            }
+            else if (onTarget && _strategy == Strategy.Efficient)
             {
                 string saving = _origSlowW > 0 && t != null && _origSlowW - t.SlowValue >= 5 ? $", {_origSlowW - t.SlowValue:F0} W below full power" : "";
                 SetHealth(Health.Optimal, "Efficient",

@@ -177,7 +177,7 @@ public sealed class MainForm : Form
             switch (cmd)
             {
                 case "ready": _pageReady = true; PostConfig(); PostState(); break;
-                case "mode": ApplyMode(Int(), save: true); _game.UserPickedMode(); break;
+                case "mode": ApplyMode(Int(), save: true); _game.UserPickedMode(Int()); break;
                 case "desktopSaver": _config.DesktopSaver = Bool(); _config.Save(); _game.DesktopSaverChanged(); break;
                 case "heatGuard": _config.HeatGuard = Bool(); _config.Save(); break;
                 case "battery":
