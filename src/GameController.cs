@@ -412,6 +412,9 @@ public sealed partial class GameController : IDisposable
         _onTargetSeconds = _probeFloorW = 0;
         _loadHistory.Clear();
         _lowFpsSeconds = 0;
+        _spareFromW = null;
+        _capFloorW = 0;
+        _noCutsUntil = DateTime.MinValue;
         ResetPowerSearch();
         _probeFloorUntil = DateTime.MinValue;
         _lastStepWasProbe = false;
@@ -681,6 +684,50 @@ public sealed partial class GameController : IDisposable
     private int _ceilingShortSeconds;
     private const int ThrottleEpisodeSeconds = 180, CeilingRaiseWaitSeconds = 300, CeilingRaiseEverySeconds = 60, CeilingStepW = 5;
 
+    // 2026-12-31, Kingdom Come: a 120-145 fps menu got the budget cut from 110 to 38 W without a single measurement.
+    // In the game itself, at 51 W, the CPU fell to 0.4-1 GHz (~10 fps, 58-70 °C) and stayed there for 11 minutes:
+    // that looks like a firmware throttle, so every controller and Lag held still and waited for the firmware to let
+    // go, but it was our own cap. Picking Turbo by hand brought it back to 3.8 GHz in 5 s. The two are easy to tell
+    // apart: power sits right at our cap here, and falls far below it in a firmware throttle (42 W under a 97 W cap).
+    private int? _spareFromW;               // budget before the current run of "plenty of fps" cuts
+    private int _capFloorW;                 // our own cap choked the CPU near here: not this low again this session
+    private DateTime _noCutsUntil = DateTime.MinValue;
+    private const double SpareFloor = 0.6;  // "plenty of fps" alone may cut to 60 % of full power, no further
+    private const int NoCutsAfterChokeSeconds = 600;
+
+    private int CutFloorW => Math.Min(MaxBudgetW, Math.Max(_config.MinPowerCapW, _capFloorW));
+    private int SpareFloorW => Math.Max(CutFloorW, (int)(MaxBudgetW * SpareFloor));
+
+    /// <summary>The CPU is crawling under load, is not hot, and uses exactly what our own cap allows: the cap is the cause.</summary>
+    private bool ChokedByOwnCap(RyzenSmu.Telemetry? t) =>
+        t != null && _capW is int c && LastCpuLoad >= CollapseLoadPct && _clockMhz > 0 && _clockMhz < CollapseMhz
+        && t.SlowValue >= c * 0.95 && t.FastValue >= c * 0.9 && t.TctlValue < _appliedTctl - 5;
+
+    /// <summary>Our cap choked the CPU: full power at once, no cuts for 10 minutes, and never that low again this session.</summary>
+    private void ReleaseOwnCap(string why)
+    {
+        int from = _capW ?? _budgetW;
+        _collapseSeconds = 0;
+        _step = null;
+        _perfTrial = null;
+        _spareFromW = null;
+        _lastStepWasProbe = false;
+        _capFloorW = Math.Max(_capFloorW, (int)(from * 1.3));
+        _noCutsUntil = DateTime.Now.AddSeconds(NoCutsAfterChokeSeconds);
+        if (_nextDownTry < _noCutsUntil) _nextDownTry = _noCutsUntil;
+        // The throttle ceiling itself was the cap: it was learned too low. Back up to a safe margin under its trigger.
+        if (_ceilingW is int cw && cw <= from)
+        {
+            int raised = Math.Max(cw, Math.Min(_origSlowW, _triggerW is int tw ? (int)(tw * 0.9) : _origSlowW));
+            _ceilingW = raised;
+            _learner.RaiseCeiling(raised, Math.Min(_origSlowW - 1, raised));
+        }
+        if (_strategy == Strategy.Efficient) ApplyBudget(MaxBudgetW);
+        else RemovePowerCap(null);
+        AddEvent("action", $"D-Helper's own {from} W cap was choking the CPU ({_clockMhz / 1000.0:F1} GHz, {why}): back to full power");
+        Log.Write($"OWN CAP CHOKE: {_clockMhz} MHz at {LastCpuLoad}% load under our {from} W cap ({why}) -> full power, no cuts below {_capFloorW} W this session");
+    }
+
     private void UpdateHardThrottleGuard()
     {
         var t = LastTelemetry;
@@ -691,6 +738,11 @@ public sealed partial class GameController : IDisposable
         {
             _recentPowerW.Enqueue(Math.Max(t.FastValue, t.StapmValue));
             while (_recentPowerW.Count > 10) _recentPowerW.Dequeue();
+        }
+        if (_collapseSeconds >= 2 && !GuardHolding && _strategy != Strategy.Manual && ChokedByOwnCap(t))
+        {
+            ReleaseOwnCap("not a firmware throttle");
+            return;
         }
         if (_collapseSeconds != 2) return;
 
@@ -869,6 +921,26 @@ public sealed partial class GameController : IDisposable
         bool atWall = t != null && t.TctlValue >= _appliedTctl - 1 && LastCpuLoad >= GamingLoadPct;
         _wallSeconds = atWall ? _wallSeconds + 1 : 0;
 
+        // The spare frames that got the budget cut are gone (a menu or intro ended, the game began): undo the whole run of
+        // cuts at once. Deliberately before the "loading" rule: giving power back is harmless.
+        if (_spareFromW is int spare)
+        {
+            if (_budgetW >= spare) _spareFromW = null;
+            else if (_tightSeconds >= 2 && _step == null)
+            {
+                int cut = _budgetW;
+                _spareFromW = null;
+                _lastStepWasProbe = false;
+                ApplyBudget(spare);
+                BudgetEvent("action", $"FPS fell to {fps:F0} (1% low {low:F0}) at {cut} W: back to {_budgetW} W");
+                Log.Write($"Spare-fps cuts undone: {fps:F1} fps, low {low:F1} at {cut} W -> {_budgetW} W");
+                return;
+            }
+            // A minute on target without frames to spare: this budget has proven itself in the game.
+            else if (onTarget && !comfy && since >= 60) _spareFromW = null;
+        }
+        bool mayCut = !loading && DateTime.Now >= _noCutsUntil;
+
         // Samples at the current budget once it has settled: the baseline for the next measured power step.
         if (since >= SettleSeconds && !loading && _step == null)
         {
@@ -905,27 +977,30 @@ public sealed partial class GameController : IDisposable
             ApplyBudget(_probeFromW);
             BudgetEvent("action", $"{_probeFloorW} W cost frames (1% low {low:F0}): back to {_budgetW} W");
         }
-        else if (atWall && !tight && _wallSeconds >= 3 && since >= 3 && _budgetW > _config.MinPowerCapW)
+        else if (atWall && !tight && !loading && _wallSeconds >= 3 && since >= 3 && _budgetW > SpareFloorW)
         {
             // At the temperature limit with frames to spare: a little less power gives steadier frames.
-            ApplyBudget((int)(_budgetW * 0.94));
+            if (comfy) _spareFromW ??= _budgetW;
+            ApplyBudget(Math.Max(SpareFloorW, (int)(_budgetW * 0.94)));
             BudgetEvent("action", $"CPU at its {_appliedTctl}°C limit: power trimmed to {_budgetW} W for steadier frames");
         }
         else if (tight && !loading && _tightSeconds >= 3 && since >= SettleSeconds)
         {
             PowerSearch(fps, low, target, atWall);   // at the temperature limit only a step down can be worth testing
         }
-        else if (comfy && _comfySeconds >= 5 && since >= 4 && _budgetW > _config.MinPowerCapW)
+        else if (comfy && mayCut && _comfySeconds >= 5 && since >= 4 && _budgetW > SpareFloorW)
         {
+            // Many frames can also mean a menu, so this stops at 60 % of full power; below that only the slow probes go on.
             _lastStepWasProbe = false;
-            ApplyBudget(Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.92)));
+            _spareFromW ??= _budgetW;
+            ApplyBudget(Math.Max(SpareFloorW, (int)(_budgetW * 0.92)));
             BudgetEvent("good", $"{fps:F0} fps is plenty: power lowered to {_budgetW} W ({ModeName(_currentMode)})");
         }
-        else if (onTarget && low >= target * 0.9 && _onTargetSeconds >= 60 && since >= 60 && _budgetW > _config.MinPowerCapW)
+        else if (onTarget && mayCut && low >= target * 0.9 && _onTargetSeconds >= 60 && since >= 60 && _budgetW > CutFloorW)
         {
             // Holding the target with margin for a minute (e.g. at a frame cap): try a little less power, and with it a
             // quieter mode and fan curve. If FPS drops, it is undone at once and that budget is avoided for 5 minutes.
-            int next = Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.95));
+            int next = Math.Max(CutFloorW, (int)(_budgetW * 0.95));
             bool floorActive = DateTime.Now < _probeFloorUntil && next <= _probeFloorW;
             if (!floorActive && next < _budgetW)
             {
@@ -1023,12 +1098,12 @@ public sealed partial class GameController : IDisposable
             StartStep(Math.Min(MaxBudgetW, (int)(_budgetW * factor) + 3), baseFps, baseLow,
                 $"FPS {baseFps:F0} (1% low {baseLow:F0}) under {target}: testing whether more power helps");
         }
-        else if (DateTime.Now >= _nextDownTry && _budgetW > _config.MinPowerCapW)
+        else if (DateTime.Now >= _nextDownTry && _budgetW > CutFloorW)
         {
             // At the knee or at full power and still short: check whether less power gives the same frames.
             // The first step down may go straight to what was enough last session; after that, 10 % at a time.
-            int down = Math.Max(_config.MinPowerCapW, (int)(_budgetW * 0.90));
-            if (_learnedStartW is int ls && ls < down) { down = Math.Max(_config.MinPowerCapW, ls); _learnedStartW = null; }
+            int down = Math.Max(CutFloorW, (int)(_budgetW * 0.90));
+            if (_learnedStartW is int ls && ls < down) { down = Math.Max(CutFloorW, ls); _learnedStartW = null; }
             StartStep(down, baseFps, baseLow, $"FPS {baseFps:F0} at {_budgetW} W: testing whether {down} W gives the same");
         }
     }
@@ -1510,7 +1585,12 @@ public sealed partial class GameController : IDisposable
                 ? $"load {LastCpuLoad}%, {_clockMhz / 1000.0:F2} GHz, no sensor reading"
                 : $"{t.TctlValue:F0}°C (limit {t.TctlLimit:F0}), {_clockMhz / 1000.0:F2} GHz, load {LastCpuLoad}%" + (_capW is int cap ? $", cap {cap} W" : "");
 
-            if (gaming && collapsed)
+            if (gaming && _strategy != Strategy.Manual && !GuardHolding && ChokedByOwnCap(t))
+            {
+                verdict = $"CPU was choked by D-Helper's own power cap ({facts}). Responding: back to full power.";
+                ReleaseOwnCap("lag reported");
+            }
+            else if (gaming && collapsed)
             {
                 // Firmware emergency throttle: the guard has (or will in a second) set a ceiling. Don't touch caps.
                 verdict = $"CPU forced down to {_clockMhz / 1000.0:F1} GHz by the laptop's firmware ({facts}). That's the stutter, not the GPU. " +
@@ -1534,7 +1614,7 @@ public sealed partial class GameController : IDisposable
                     ApplyBudget(down.FromW);
                     Log.Write($"Power step {down.FromW} -> {down.ToW} W cancelled: lag reported");
                 }
-                _nextDownTry = DateTime.Now.AddSeconds(2 * DownTrySeconds);   // no cuts for a while after a lag report
+                _nextDownTry = _noCutsUntil = DateTime.Now.AddSeconds(2 * DownTrySeconds);   // no cuts for a while after a lag report
                 if (_step != null || _perfTrial != null)
                     verdict = $"{head}. A test of more power is already running.{gpuNote}";
                 else if (_budgetW < MaxBudgetW)
