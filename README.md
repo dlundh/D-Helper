@@ -59,34 +59,49 @@ measures every game's frame rate itself from the graphics kernel's present event
 FPS monitor) and works towards **one global goal: stay above the target FPS (default 60) with as little power,
 clock and fan noise as possible.**
 
-* **Efficient (default):** one power budget drives the performance mode (Silent ≤ 45 W, Balanced ≤ 85 W, Turbo above,
-  each with its own firmware fan curve) and the CPU power cap. With a clear margin (> +30 % FPS and good 1 % lows for
-  5 s) the budget drops 8 % at a time; when FPS gets close to the target (< +10 %, or 1 % lows < 85 %) it rises ~20 %
-  within 2 s. Easy games end up quiet and cool; you lose only frames you couldn't see the difference of.
-* **Max performance:** if a game can't reach the target even at full power, D-Helper switches to everything below
-  (Turbo, undervolt, fans, steady clocks, speed learning), and returns to Efficient once the game has 50 % to spare.
-* **Memory:** the budget each game settles at is remembered, so the next session starts right there.
-* `Ctrl+Alt+L` in Efficient mode immediately gives the game ~25 % more power.
+The controller (`PowerGovernor.cs`) doesn't try to recognise menus, loading screens or what limits a game. It follows four rules:
+
+1. **Full power is the default.** Less is a saving that has to keep proving itself.
+2. **If a saving might be holding the game back, the power comes back first** (about 2 s), and the reason is worked out afterwards.
+3. **Savings are measured**, against the power before them, and only count while the frame rate they were measured at holds.
+4. **What was learned only chooses what to try next.** It can never delay rule 2.
+
+One power budget drives the performance mode (Silent ≤ 45 W, Balanced ≤ 85 W, Turbo above, each with its own firmware fan
+curve) and the CPU power cap. A budget that cost frames is avoided for 3 minutes, longer each time. If the target is out of
+reach even at full power, it still saves whatever buys no frames. What was enough is remembered per game and tried first next time.
+`Ctrl+Alt+L` gives full power at once and stops saving for 10 minutes.
+
+### Claude
+
+With **Let Claude advise** on (Game mode tab), D-Helper asks Claude through [Claude Code](https://claude.com/claude-code) on this
+PC, signed in with your own Claude plan (`claude auth login`), so it counts toward that plan's usage limits. It asks after 3 minutes
+of play, again when a game keeps missing its target, now and then otherwise, and once after the game (8 requests per game at most
+by default). Claude answers with a power level to test, a fan preference, and graphics settings to change:
+
+* Power suggestions go to the governor like any other saving: measured, and undone if they cost frames.
+* Graphics settings are only shown. D-Helper never edits game files.
+* Claude gets the laptop model, the game's name and the measurements. It has no tools: no files, commands or web access
+  (`ClaudeAdvisor.cs`). That matters because D-Helper, and so what it starts, runs as administrator.
+* No internet, not signed in or out of usage: everything else works as before.
 
 The mechanisms underneath:
 
 1. Sets the CPU temperature limit (default 93 °C) and picks the mode from the power budget. ASUS firmware sometimes
    resets limits mid-game; D-Helper checks them every second and puts them back within 3 s.
-2. Applies the **game undervolt** (Curve Optimizer all-core, default −40) **only in max-performance (CPU-bound) games,
-   in the foreground, after 10 consecutive seconds at ≥ 60 % CPU load**, and removes it the moment load drops under
-   40 %, the game goes to the background, switches to Efficient, or closes. A deep offset is only stable while every core
+2. Applies the **game undervolt** (Curve Optimizer all-core, default −40) **only in games that miss the target at full power
+   with the CPU at its temperature limit, in Turbo, in the foreground, after 10 consecutive seconds at ≥ 60 % CPU load**, and removes it the moment load drops under
+   40 %, the game goes to the background, holds its target again, leaves Turbo, or closes. A deep offset is only stable while every core
    stays busy: an earlier, looser rule (25 % load, or instantly on throttling) applied −40 in WoW at 26–58 % bursty load
    and crashed Windows within seconds. Light games and the desktop always use the safe offset (0).
 3. **Fans first:** an aggressive fan curve kicks in 3 °C below the limit, or at once when throttling is detected.
 4. **Throttle detection** every second: thermal limit, power limit, or the effective clock falling below 85 % of its
    recent peak under load. If it persists 15 s with undervolt and fan boost already on, D-Helper suggests next steps.
-5. **Steady clocks (auto power cap):** if the CPU keeps hitting its limit even with the fans boosted, D-Helper lowers
+5. **Steady clocks (auto power cap), only for games whose frame rate can't be read:** if the CPU keeps hitting its limit even with the fans boosted, D-Helper lowers
    the CPU power limit ~6 % every 3 s until it sits just under the limit, giving a slightly lower but steady clock
    instead of boost-and-crash stutter. After 10 s with 5 °C of headroom it gives power back ~5 % at a time, and the
    original limits return when the game closes. (Tested: capping a 133 W draw to 80 W cut Tctl from 95 to 85 °C in 1 s.)
 6. **Report lag — `Ctrl+Alt+L`, works in-game:** plays a short sound, records the moment (chart marker, timeline,
-   `lag-reports.csv`) and checks whether the CPU was the bottleneck. If it was, D-Helper reacts harder at once
-   (fans maxed, power cap stepped down ~12 %); if not, it tells you the stutter likely came from the GPU, network or game.
+   `lag-reports.csv`), gives the game full power and says what the CPU and GPU were doing.
 7. **Crash guard:** if Windows goes down while the undervolt is on, or CPU hardware errors (WHEA) are logged,
    the game undervolt is made 5 less aggressive automatically.
 8. Logs a CSV of load, effective clock, temperature, power, power cap, lag marks, undervolt state and fan speed for each session.
@@ -129,6 +144,15 @@ Copy-Item src\DHelper.ico app\
 .\tools\make-shortcut.ps1 -Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\D-Helper.lnk"
 ```
 
+### Tests
+
+```powershell
+dotnet run -c Release --project tests
+```
+
+Runs the power controller through situations from real sessions and 5000 random games, and fails if it ever holds a struggling
+game back for longer than it should. Run it after every change to `PowerGovernor.cs`; `-v` shows each decision.
+
 Start D-Helper before games that use EA anti-cheat: it blocks starting frame-rate tracing while the game runs.
 
 ## Layout
@@ -138,14 +162,17 @@ src/
   AsusAcpi.cs        ATKACPI DeviceIoControl wrapper (modes, battery, sensors, fan curves)
   AsusHid.cs         USB HID: keyboard backlight, Aura lighting and light bar (SetupAPI + hid.dll)
   RyzenSmu.cs        Ryzen SMU via PawnIO: undervolt, Tctl limit, power limits, PM-table telemetry
-  GameController.cs  auto game detection, efficient/performance strategy, load-gated undervolt, fan boost,
-                     steady clocks, crash guard, CSV logging
+  GameController.cs  auto game detection, load-gated undervolt, fans, steady clocks, crash guard, CSV logging
+  PowerGovernor.cs   how much power a game gets, every second (no hardware access, tested in tests/)
+  ClaudeAdvisor.cs   advice from Claude through Claude Code: requests, limits, checking the answers
+  SessionStats.cs    a session condensed to what Claude gets to see
   FpsMonitor.cs      per-process FPS and 1 % lows from DxgKrnl present events (ETW)
   CapLearner.cs      per-game memory: efficient budget and fastest steady power cap
   MainForm.cs        window, tray and WebView2 bridge (JSON messages to/from the dashboard)
   ui/index.html      the dashboard (embedded; opens standalone in a browser with sample data)
   AppConfig.cs       settings, start at sign-in (Task Scheduler), log
   RyzenSMU.bin       signed PawnIO RyzenSMU module (third-party, see below)
+tests/               simulator and random games for PowerGovernor
 docs/
   PROTOCOL.md        everything recovered from G-Helper, with REA evidence IDs and hardware test results
 ```

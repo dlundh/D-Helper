@@ -8,12 +8,10 @@ namespace DHelper;
 /// The performance brain. Every second it reads the CPU's power/thermal table, effective clock, load and fans,
 /// decides whether the laptop is throttling, and - while a listed game runs - fixes it automatically:
 ///
-///   1. Game starts: Turbo + CPU temperature limit.
-///   2. Undervolt (default -40) applied after 3 s of >= 25 % load, or IMMEDIATELY if throttling is detected.
-///      It is only removed when the CPU is truly idle (< 12 % for 5 s, e.g. alt-tabbed) because a deep offset
-///      that is stable under load can crash at idle. Game exit always restores the safe offset.
-///   3. Thermal limit reached: fans go to the aggressive curve at once.
-///   4. Still throttling 15 s later with both fixes active: concrete suggestions (with one-click actions).
+///   1. Game starts: full power + CPU temperature limit. PowerGovernor then decides the power budget every second.
+///   2. Undervolt (default -40) only in Turbo, when the game misses its target at the CPU's temperature limit, after 10 s
+///      at >= 60 % load; removed under 40 %. A deep offset that is stable under load can crash at light load.
+///   3. Claude (ClaudeAdvisor) suggests what to test and which graphics settings to change, a few times per game.
 ///
 /// Crash guard: a marker file exists while the deep offset is active. If D-Helper starts and finds it,
 /// Windows went down with the offset applied, so the game offset is made 5 less aggressive.
@@ -37,7 +35,11 @@ public sealed partial class GameController : IDisposable
         double? Fps, double? FpsLow, int TargetFps, string Strategy, int? BudgetW, int? SavingW, string? ModeName, bool GameForeground,
         double? LastGameFps, double? LastGameFpsLow, int? LastGameFpsAgeSec,
         IReadOnlyList<Event> Events, IReadOnlyList<Advice> Advice, string? CrashGuardMessage,
+        ClaudeView Claude,
         float? GpuTemp, int GpuLoad, string? GpuProcess, string? GpuName, string HeatGuard, int GpuHotC, int GpuCriticalC);
+
+    public sealed record ClaudeView(bool Enabled, bool Busy, bool Problem, string Status, string? Game, string? Note,
+        IReadOnlyList<ClaudeAdvisor.Tip> Tips, int Calls, int MaxCalls);
 
     /// <summary>Efficient = hold the FPS target with the least power. Performance = the game needs everything.</summary>
     public enum Strategy { None, Efficient, Performance, Manual }   // Manual: the user picked the mode during this game
@@ -85,14 +87,19 @@ public sealed partial class GameController : IDisposable
     private double? _lastFgFps, _lastFgLow; // last real (in-game) reading, shown while you look at the dashboard
     private DateTime _lastFgTime;
 
-    // Efficiency controller: one power budget (W) that also picks the performance mode
+    // Efficiency: one power budget (W), decided by the governor, that also picks the performance mode
+    private readonly PowerGovernor _gov = new();
     private Strategy _strategy = Strategy.None;
     private int _budgetW, _currentMode = -1;
-    private int _tightSeconds, _comfySeconds, _noFpsSeconds, _maxedSeconds, _recoverSeconds, _stableBudgetSeconds;
-    private DateTime _lastBudgetChange, _lastBudgetEvent;
-    private int _onTargetSeconds, _probeFloorW, _probeFromW;     // probing down while the FPS target holds
-    private DateTime _probeFloorUntil;
-    private bool _lastStepWasProbe;
+    private int _noFpsSeconds, _pushSeconds, _easeSeconds;
+    private DateTime _lastDecisionEvent;
+
+    // Claude: advice while playing and a review afterwards
+    private readonly ClaudeAdvisor _claude;
+    private SessionStats _stats = new();
+    private string _fanHint = "auto";
+    private string? _claudeGame, _claudeNote;
+    private IReadOnlyList<ClaudeAdvisor.Tip> _claudeTips = Array.Empty<ClaudeAdvisor.Tip>();
     private long _prevIdle, _prevTotal;
     private StreamWriter? _csv;
 
@@ -127,7 +134,7 @@ public sealed partial class GameController : IDisposable
     // their maximum (~6300 rpm) from ~77 °C, 15 °C below the limit (PoE2, 2026-12-19). This one ramps gently
     // (55 % at 80 °C) and still reaches 100 % at 93 °C, so it settles a few degrees hotter instead of running flat out.
     private static readonly byte[] QuietCurve = { 50, 60, 68, 74, 80, 85, 89, 93, 20, 28, 36, 45, 55, 70, 88, 100 };
-    private const int QuietEnterMarginC = 12, QuietExitMarginC = 4, QuietEnterSeconds = 30, QuietExitSeconds = 3;
+    private const int QuietHintMarginC = 7, QuietEnterMarginC = 12, QuietExitMarginC = 4, QuietEnterSeconds = 30, QuietExitSeconds = 3;
     private const int QuietGpuEnterMarginC = 10, QuietGpuExitMarginC = 5, QuietRetrySeconds = 180, QuietReassertSeconds = 15;
     private bool _quietFans;
     private int _quietOkSeconds, _quietHotSeconds;
@@ -138,6 +145,7 @@ public sealed partial class GameController : IDisposable
         _acpi = acpi;
         _smu = smu;
         _config = config;
+        _claude = new ClaudeAdvisor(config);
         _baseMhz = ReadBaseMhz();
         try { _perfCounter = new PerformanceCounter("Processor Information", "% Processor Performance", "_Total"); _perfCounter.NextValue(); }
         catch { _perfCounter = null; }
@@ -168,7 +176,7 @@ public sealed partial class GameController : IDisposable
                 _phase == Phase.GameUndervolted, _phase == Phase.GameUndervolted ? _appliedUv : _config.SafeUndervolt,
                 _coolingBoost, _smu.IsReady, _smu.Status,
                 _capW, _lagCount, _phase is Phase.GameIdle or Phase.GameUndervolted
-                    ? (_strategy == Strategy.Efficient ? EfficientStatus()
+                    ? (_strategy != Strategy.Manual && !FpsUnmeasurable ? EfficientStatus()
                         : _strategy == Strategy.Manual ? $"Your pick · {ModeName(_currentMode)} · automatic again when {ActiveGame} closes"
                         : _learner.Status) : "",
                 _fpsAvg, _fpsLow, _config.TargetFps, _strategy.ToString(),
@@ -178,6 +186,7 @@ public sealed partial class GameController : IDisposable
                 _gameForeground,
                 _lastFgFps, _lastFgLow, _lastFgFps != null ? (int)(DateTime.Now - _lastFgTime).TotalSeconds : null,
                 _events.ToList(), _advice.ToList(), CrashGuardMessage,
+                new ClaudeView(_config.ClaudeEnabled, _claude.Busy, _claude.Problem, _claude.Status, _claudeGame, _claudeNote, _claudeTips, _claude.CallsThisSession, _config.ClaudeCallsPerSession),
                 LastGpu?.TempC, LastGpu?.LoadPct ?? 0, LastGpu?.TopProcess, LastGpu?.Name, Guard.ToString(), _config.GpuHotC, _config.GpuCriticalC);
         }
     }
@@ -278,6 +287,7 @@ public sealed partial class GameController : IDisposable
                     if (_phase is not (Phase.GameIdle or Phase.GameUndervolted)) EnterGame(game);
                     SampleFps();
                     TrackLoads();
+                    TrackStats();
                     bool manual = _strategy == Strategy.Manual;
                     // Manual: the picked mode's own firmware limits apply, so don't push our CPU limit over them.
                     if (manual) { if (LastTelemetry is { } mt) _appliedTctl = (int)Math.Round(mt.TctlLimit); }
@@ -287,12 +297,13 @@ public sealed partial class GameController : IDisposable
                     if (!GuardHolding) UpdateCooling(); else StopQuietFans("heat guard", restoreCurve: false);
                     // During a firmware hard throttle every reading is meaningless (0.4 GHz, single-digit FPS): hold.
                     // While the heat guard holds Silent, power controllers would only fight it: hold too.
+                    if (!manual) WatchFpsReading();
                     if (Collapsed || GuardHolding || manual) { }
-                    else if (_perfTrial != null) { if (_strategy == Strategy.Performance) UpdatePowerCap(); UpdatePerfTrial(); }
-                    else if (_strategy == Strategy.Efficient) UpdateEfficiency();
-                    else { UpdatePowerCap(); CheckEfficiencyReturn(); }
+                    else if (FpsUnmeasurable) UpdatePowerCap();
+                    else UpdateBudget();
                     if (!Collapsed && !GuardHolding && !manual) UpdateCeilingRecovery();
                     ReassertCeiling();
+                    UpdateClaude();
                     WriteCsv();
                     string fps = _fpsAvg is double f ? $"{f:F0} fps · " : "";
                     string uv = _phase == Phase.GameUndervolted ? $"undervolt {_appliedUv} on" : "undervolt waiting for load";
@@ -302,6 +313,7 @@ public sealed partial class GameController : IDisposable
 
             AssessHealth();
             RecordBlackBox();
+            if (_pendingReview != null && !_claude.Busy && _pendingReview()) _pendingReview = null;
         }
         catch (Exception ex)
         {
@@ -336,8 +348,6 @@ public sealed partial class GameController : IDisposable
             _desktopMode = -1;
             if (_phase is not (Phase.GameIdle or Phase.GameUndervolted) || ActiveGame == null) return;
             _strategy = Strategy.Manual;
-            _perfTrial = null;
-            _step = null;
             _currentMode = mode;   // everything that restores "the mode in effect" now restores this one
             _capW = null;          // the mode change rewrote the power limits: the firmware's own apply
             _coolingBoost = false;
@@ -408,16 +418,8 @@ public sealed partial class GameController : IDisposable
         _smu.SetTctlLimit(_config.GameTempTarget);
         _appliedTctl = _config.GameTempTarget;
         _highLoadSeconds = _lowLoadSeconds = _hotSeconds = _coolSeconds = _throttleSeconds = 0;
-        _tightSeconds = _comfySeconds = _noFpsSeconds = _maxedSeconds = _recoverSeconds = _stableBudgetSeconds = 0;
-        _onTargetSeconds = _probeFloorW = 0;
+        _noFpsSeconds = _pushSeconds = _easeSeconds = 0;
         _loadHistory.Clear();
-        _lowFpsSeconds = 0;
-        _spareFromW = null;
-        _capFloorW = 0;
-        _noCutsUntil = DateTime.MinValue;
-        ResetPowerSearch();
-        _probeFloorUntil = DateTime.MinValue;
-        _lastStepWasProbe = false;
         _peakClockMhz = 0;
         _coolingBoost = false;
         _quietFans = false;
@@ -427,19 +429,20 @@ public sealed partial class GameController : IDisposable
         _fpsAvg = _fpsLow = null;
         OpenCsv(game);
 
-        // Start efficient: from the budget learned for this game, or from full power and work down.
+        // Full power first; the governor saves from there, and only what measurements allow. What earlier sessions (or Claude's
+        // review of them) found is merely the first thing it tries.
         _strategy = Strategy.Efficient;
-        // Start at full power (within any throttle ceiling), not at the learned budget: PoE2 on 2026-12-19 started at a
-        // learned 90 W, was under target 93 % of the time there, and needed 3.5 minutes of tests to get up to 110 W.
-        // No power is cut in the first 5 minutes anyway; then the first step down may jump straight to the learned
-        // budget, and is kept only if the frames hold.
         int? learnedBudget = _learner.EfficientStart(game);
-        _learnedStartW = learnedBudget;
+        _gov.Start(DateTime.Now, MaxBudgetW, _config.MinPowerCapW, learnedBudget, _learner.NeededMoreThan(game));
         _budgetW = MaxBudgetW;
         ApplyBudget(_budgetW);
+        _stats = new SessionStats();
+        _claude.NewSession();
+        (_fanHint, _claudeNote, _claudeTips) = _learner.ClaudeAdvice(game);
+        _claudeGame = game;
         Log.Write($"Game mode: {game} started -> efficient, budget {_budgetW} W, Tctl target {_config.GameTempTarget}°C");
         AddEvent("action", learnedBudget != null
-            ? $"{game} detected: starting at full power ({_budgetW} W), aiming for {_config.TargetFps}+ fps; {learnedBudget} W was enough last time and will be tested after 5 minutes"
+            ? $"{game} detected: starting at full power ({_budgetW} W), aiming for {_config.TargetFps}+ fps; {learnedBudget} W was enough last time and is tested first"
             : $"{game} detected: aiming for {_config.TargetFps}+ fps with as little power as possible");
         _phase = Phase.GameIdle;
     }
@@ -451,8 +454,10 @@ public sealed partial class GameController : IDisposable
         _ceilingW = null; // so the original limits come back
         RemovePowerCap(null);
         if (hadCeiling && _origSlowW > 0) _smu.SetPowerLimits(_origStapmW, _origSlowW, _origFastW);
-        if (_strategy == Strategy.Efficient && _stableBudgetSeconds >= 30) _learner.RecordEfficient(_budgetW);
+        if (_strategy != Strategy.Manual) _learner.RecordGovernor(_stats.HeldW, _gov.NeededMoreThanW);
+        string endedGame = ActiveGame ?? "";
         _learner.EndSession();
+        if (!_closing) ReviewWithClaude(endedGame);
         _strategy = Strategy.None;
         _gamePid = 0;
         _fpsAvg = _fpsLow = null;
@@ -503,7 +508,7 @@ public sealed partial class GameController : IDisposable
             AddEvent("info", "Undervolt paused: only used while a CPU-bound game keeps every core busy");
             return;
         }
-        if (_phase == Phase.GameIdle && _highLoadSeconds >= EnterSeconds && _strategy == Strategy.Performance && _gameForeground)
+        if (_phase == Phase.GameIdle && _highLoadSeconds >= EnterSeconds && _strategy == Strategy.Performance && _gameForeground && _currentMode == AsusAcpi.ModeTurbo)
         {
             ApplyGameUndervolt("CPU under load");
         }
@@ -614,7 +619,7 @@ public sealed partial class GameController : IDisposable
         float? gpu = LastGpu?.TempC;
         bool turbo = _currentMode == AsusAcpi.ModeTurbo;
         bool guardFree = Guard == GuardState.Normal;   // the heat guard's own curve wins
-        bool allowed = _config.QuietFans && turbo && !_coolingBoost && guardFree;
+        bool allowed = _config.QuietFans && _fanHint != "cool" && turbo && !_coolingBoost && guardFree;
         bool cpuHot = t.TctlValue >= _appliedTctl - QuietExitMarginC || t.ThermalLimited;
         bool gpuHot = gpu is float g && g >= _config.GpuHotC - QuietGpuExitMarginC;
 
@@ -636,7 +641,8 @@ public sealed partial class GameController : IDisposable
             return;
         }
 
-        bool cool = t.TctlValue < _appliedTctl - QuietEnterMarginC && (gpu is not float g2 || g2 < _config.GpuHotC - QuietGpuEnterMarginC);
+        // Claude may ask for quiet: then a smaller margin is enough to try it. When to stop never changes.
+        bool cool = t.TctlValue < _appliedTctl - (_fanHint == "quiet" ? QuietHintMarginC : QuietEnterMarginC) && (gpu is not float g2 || g2 < _config.GpuHotC - QuietGpuEnterMarginC);
         _quietOkSeconds = allowed && cool ? _quietOkSeconds + 1 : 0;
         if (_quietOkSeconds >= QuietEnterSeconds && DateTime.Now >= _quietRetryAt)
         {
@@ -646,6 +652,18 @@ public sealed partial class GameController : IDisposable
             _quietHotSeconds = 0;
             AddEvent("action", $"Quiet fans: CPU {t.TctlValue:F0}°C{(gpu is float g3 ? $", GPU {g3:F0}°C" : "")}, plenty of headroom");
         }
+    }
+
+    /// <summary>Going (back) to Turbo for more power is no reason to roar if it's cool: start on the quiet curve, not after 30 s of noise.</summary>
+    private void KeepQuiet()
+    {
+        if (_currentMode != AsusAcpi.ModeTurbo || !_config.QuietFans || _fanHint == "cool" || Guard != GuardState.Normal || DateTime.Now < _quietRetryAt) return;
+        if (LastTelemetry is not { } t || t.TctlValue >= _appliedTctl - QuietEnterMarginC) return;
+        if (LastGpu?.TempC is float g && g >= _config.GpuHotC - QuietGpuEnterMarginC) return;
+        _acpi.SetFanCurves(QuietCurve);
+        _quietFans = true;
+        _quietCurveAt = DateTime.Now;
+        _quietHotSeconds = 0;
     }
 
     private void StopQuietFans(string why, bool restoreCurve)
@@ -668,7 +686,7 @@ public sealed partial class GameController : IDisposable
     // Nothing can shorten it once it fires, so the guard prevents the next one: it remembers a per-game power
     // ceiling 15 % under the peak that triggered it and never lets the CPU above that in that game again.
     private int? _ceilingW;
-    private int _collapseSeconds;
+    private int _collapseSeconds, _chokeSeconds;
     private readonly Queue<double> _recentPowerW = new();
     private const int CollapseMhz = 1000, CollapseLoadPct = 50, MinCeilingW = 60;
 
@@ -684,48 +702,22 @@ public sealed partial class GameController : IDisposable
     private int _ceilingShortSeconds;
     private const int ThrottleEpisodeSeconds = 180, CeilingRaiseWaitSeconds = 300, CeilingRaiseEverySeconds = 60, CeilingStepW = 5;
 
-    // 2026-12-31, Kingdom Come: a 120-145 fps menu got the budget cut from 110 to 38 W without a single measurement.
-    // In the game itself, at 51 W, the CPU fell to 0.4-1 GHz (~10 fps, 58-70 °C) and stayed there for 11 minutes:
-    // that looks like a firmware throttle, so every controller and Lag held still and waited for the firmware to let
-    // go, but it was our own cap. Picking Turbo by hand brought it back to 3.8 GHz in 5 s. The two are easy to tell
-    // apart: power sits right at our cap here, and falls far below it in a firmware throttle (42 W under a 97 W cap).
-    private int? _spareFromW;               // budget before the current run of "plenty of fps" cuts
-    private int _capFloorW;                 // our own cap choked the CPU near here: not this low again this session
-    private DateTime _noCutsUntil = DateTime.MinValue;
-    private const double SpareFloor = 0.6;  // "plenty of fps" alone may cut to 60 % of full power, no further
-    private const int NoCutsAfterChokeSeconds = 600;
-
-    private int CutFloorW => Math.Min(MaxBudgetW, Math.Max(_config.MinPowerCapW, _capFloorW));
-    private int SpareFloorW => Math.Max(CutFloorW, (int)(MaxBudgetW * SpareFloor));
-
-    /// <summary>The CPU is crawling under load, is not hot, and uses exactly what our own cap allows: the cap is the cause.</summary>
+    // 2026-12-31, Kingdom Come: at our own 51 W cap the CPU fell to 0.4-1 GHz for 11 minutes. That looks like a firmware
+    // throttle, so everything waited for the firmware to let go. The two are easy to tell apart: power sits right at our cap
+    // here, and falls far below it in a firmware throttle (42 W under a 97 W cap). The governor handles this one.
     private bool ChokedByOwnCap(RyzenSmu.Telemetry? t) =>
-        t != null && _capW is int c && LastCpuLoad >= CollapseLoadPct && _clockMhz > 0 && _clockMhz < CollapseMhz
+        t != null && (_capW ?? _ceilingW) is int c && LastCpuLoad >= CollapseLoadPct && _clockMhz > 0 && _clockMhz < CollapseMhz
         && t.SlowValue >= c * 0.95 && t.FastValue >= c * 0.9 && t.TctlValue < _appliedTctl - 5;
 
-    /// <summary>Our cap choked the CPU: full power at once, no cuts for 10 minutes, and never that low again this session.</summary>
-    private void ReleaseOwnCap(string why)
+    /// <summary>The throttle ceiling itself was the cap that choked the CPU: it was learned too low. Back to a margin under its trigger.</summary>
+    private void RaiseChokingCeiling()
     {
-        int from = _capW ?? _budgetW;
-        _collapseSeconds = 0;
-        _step = null;
-        _perfTrial = null;
-        _spareFromW = null;
-        _lastStepWasProbe = false;
-        _capFloorW = Math.Max(_capFloorW, (int)(from * 1.3));
-        _noCutsUntil = DateTime.Now.AddSeconds(NoCutsAfterChokeSeconds);
-        if (_nextDownTry < _noCutsUntil) _nextDownTry = _noCutsUntil;
-        // The throttle ceiling itself was the cap: it was learned too low. Back up to a safe margin under its trigger.
-        if (_ceilingW is int cw && cw <= from)
-        {
-            int raised = Math.Max(cw, Math.Min(_origSlowW, _triggerW is int tw ? (int)(tw * 0.9) : _origSlowW));
-            _ceilingW = raised;
-            _learner.RaiseCeiling(raised, Math.Min(_origSlowW - 1, raised));
-        }
-        if (_strategy == Strategy.Efficient) ApplyBudget(MaxBudgetW);
-        else RemovePowerCap(null);
-        AddEvent("action", $"D-Helper's own {from} W cap was choking the CPU ({_clockMhz / 1000.0:F1} GHz, {why}): back to full power");
-        Log.Write($"OWN CAP CHOKE: {_clockMhz} MHz at {LastCpuLoad}% load under our {from} W cap ({why}) -> full power, no cuts below {_capFloorW} W this session");
+        if (_ceilingW is not int cw) return;
+        int raised = Math.Max(cw, Math.Min(_origSlowW, _triggerW is int tw ? (int)(tw * 0.9) : _origSlowW));
+        if (raised == cw) return;
+        _ceilingW = raised;
+        _learner.RaiseCeiling(raised, Math.Min(_origSlowW - 1, raised));
+        Log.Write($"Ceiling {cw} W choked the CPU -> {raised} W");
     }
 
     private void UpdateHardThrottleGuard()
@@ -739,11 +731,18 @@ public sealed partial class GameController : IDisposable
             _recentPowerW.Enqueue(Math.Max(t.FastValue, t.StapmValue));
             while (_recentPowerW.Count > 10) _recentPowerW.Dequeue();
         }
-        if (_collapseSeconds >= 2 && !GuardHolding && _strategy != Strategy.Manual && ChokedByOwnCap(t))
+        if (collapsed && ChokedByOwnCap(t))
         {
-            ReleaseOwnCap("not a firmware throttle");
+            // Not the firmware: keep the governor running (a "collapse" would pause it), it gives the power back.
+            _collapseSeconds = 0;
+            if (++_chokeSeconds >= 2)
+            {
+                if (FpsUnmeasurable) RemovePowerCap("it was choking the CPU");
+                if (_capW == null) RaiseChokingCeiling();
+            }
             return;
         }
+        _chokeSeconds = 0;
         if (_collapseSeconds != 2) return;
 
         double peak = _recentPowerW.Count > 0 ? _recentPowerW.Max() : 0;
@@ -765,10 +764,9 @@ public sealed partial class GameController : IDisposable
         _triggerW = Math.Min((int)peak, _triggerW ?? int.MaxValue);
         _lastCeilingLearned = DateTime.Now;
         _ceilingShortSeconds = 0;
-        _step = null;   // a power test running into a throttle measured nothing useful
-        _perfTrial = null;
+        _gov.RestoreNow(DateTime.Now, 60, blameBudget: false);   // whatever it was testing measured nothing useful
         _learner.RecordCeiling(ceiling, _triggerW);
-        if (_strategy == Strategy.Efficient) { if (_budgetW > ceiling) ApplyBudget(ceiling); }
+        if (!FpsUnmeasurable && _strategy != Strategy.Manual) { if (_budgetW > ceiling) ApplyBudget(ceiling); }
         else if (_capW == null || _capW > ceiling) ApplyPowerCap(ceiling, "firmware emergency throttle");
         AddEvent("warn", $"Firmware emergency throttle: CPU forced to {_clockMhz / 1000.0:F1} GHz right after drawing {peak:F0} W. " +
             $"{ActiveGame} is now kept at {ceiling} W or less for now. The firmware releases the CPU by itself after about a minute.");
@@ -790,8 +788,8 @@ public sealed partial class GameController : IDisposable
         bool atCeiling = t.SlowValue >= cw - 3;
         bool headroom = t.TctlValue < _appliedTctl - 3;
         bool quiet = (DateTime.Now - _lastCeilingLearned).TotalSeconds >= CeilingRaiseWaitSeconds;
-        // In efficient mode, only when the last measured step up still bought frames (else the ceiling isn't what holds FPS back).
-        if (_strategy == Strategy.Efficient && (!_lastUpGained || _step != null)) { _ceilingShortSeconds = 0; return; }
+        // Only at full power: below it, the governor's saving is what holds the CPU, not the ceiling.
+        if (!FpsUnmeasurable && !_gov.FullPower) { _ceilingShortSeconds = 0; return; }
         _ceilingShortSeconds = shortOfTarget && atCeiling && headroom && quiet && cw < limit ? _ceilingShortSeconds + 1 : 0;
         if (_ceilingShortSeconds < CeilingRaiseEverySeconds) return;
         _ceilingShortSeconds = 0;
@@ -799,8 +797,7 @@ public sealed partial class GameController : IDisposable
         int raised = Math.Min(limit, cw + CeilingStepW);
         _ceilingW = raised;
         _learner.RaiseCeiling(raised, Math.Min(_origSlowW - 1, raised));
-        if (_strategy == Strategy.Efficient) ApplyBudget(Math.Min(MaxBudgetW, _budgetW + CeilingStepW));
-        else if (_capW == null) _smu.SetPowerLimits(raised, raised, (int)(raised * 1.1));
+        if (_capW == null) _smu.SetPowerLimits(raised, raised, (int)(raised * 1.1));
         AddEvent("good", $"{ActiveGame} at {fps:F0} fps (1% low {low:F0}) is held back by the throttle ceiling at {t.TctlValue:F0}°C: ceiling raised to {raised} W");
         Log.Write($"Ceiling raised {cw} -> {raised} W for {ActiveGame} ({fps:F0} fps, {t.TctlValue:F0}°C, limit {limit} W)");
     }
@@ -827,9 +824,16 @@ public sealed partial class GameController : IDisposable
         int mode = ModeForBudget(watts);
         if (mode != _currentMode)
         {
+            if (mode != AsusAcpi.ModeTurbo && _phase == Phase.GameUndervolted)
+            {
+                // The deep offset is only for a CPU working flat out in Turbo; at low power cores drop into idle states, where it crashes.
+                RemoveUndervolt();
+                _phase = Phase.GameIdle;
+            }
             _acpi.SetPerformanceMode(mode);   // also restores that mode's quieter/louder default fan curve
             _currentMode = mode;
-            _coolingBoost = false;
+            _coolingBoost = _quietFans = false;
+            KeepQuiet();
         }
         if (watts >= MaxBudgetW)
         {
@@ -840,9 +844,7 @@ public sealed partial class GameController : IDisposable
             _smu.SetPowerLimits(watts, watts, (int)(watts * 1.1));
             _capW = watts;
         }
-        if (watts != _budgetW) _atBudget.Clear();   // the baseline belongs to the old budget
         _budgetW = watts;
-        _lastBudgetChange = DateTime.Now;
     }
 
     // GPU-bound = GPU busy (>= 90 % over the last 10 s) while the CPU isn't (< 60 %). Only used to explain a lag report.
@@ -881,468 +883,172 @@ public sealed partial class GameController : IDisposable
         if (_gameForeground && s != null) { _lastFgFps = s.Value.Fps; _lastFgLow = s.Value.Low; _lastFgTime = DateTime.Now; }
     }
 
-    private void UpdateEfficiency()
+    /// <summary>The frame rate can't be read (20 s in front without one): the governor has nothing to go by, so max performance with steady clocks.</summary>
+    private bool FpsUnmeasurable => _noFpsSeconds >= 20;
+
+    private void WatchFpsReading()
+    {
+        if (_fpsAvg != null)
+        {
+            if (FpsUnmeasurable)
+            {
+                RemovePowerCap(null);
+                _gov.RestoreNow(DateTime.Now, 30, blameBudget: false);
+                _strategy = Strategy.Efficient;
+                AddEvent("good", $"{ActiveGame}: frame rate is readable again, back to measuring");
+            }
+            _noFpsSeconds = 0;
+        }
+        else if (_gameForeground && ++_noFpsSeconds == 20)
+        {
+            ApplyBudget(MaxBudgetW);
+            _strategy = Strategy.Performance;
+            AddEvent("warn", $"{ActiveGame}: its frame rate can't be measured" + (_fps.IsRunning ? "" : " (FPS monitor " + _fps.Status + ")") + ". Max performance: Turbo, undervolt and steady clocks.");
+        }
+    }
+
+    /// <summary>Asks the governor for this second's budget and applies it.</summary>
+    private void UpdateBudget()
     {
         var t = LastTelemetry;
-        int target = _config.TargetFps;
-        if (!_gameForeground || (DateTime.Now - _foregroundSince).TotalSeconds < ForegroundSettleSeconds)
+        if (t == null) return;
+        int want = _gov.Tick(new PowerGovernor.Sample(DateTime.Now, _fpsAvg, _fpsLow, LastCpuLoad, _clockMhz, t.SlowValue, t.TctlValue,
+            _appliedTctl > 0 ? _appliedTctl : t.TctlLimit, _gameForeground, MaxBudgetW, _config.MinPowerCapW, _config.TargetFps));
+        if (want != _budgetW)
         {
-            // Tabbed out: the game's own background frame limiter says nothing about performance. Hold, also for the
-            // first seconds back (the FPS average restarts from a few frames), and stop a running test's clock.
-            _tightSeconds = _comfySeconds = _maxedSeconds = 0;
-            if (_step != null) _step.Started = _step.Started.AddSeconds(1);
-            return;
+            Log.Write($"Budget {_budgetW} -> {want} W ({_gov.Status}; {_fpsAvg:F0} fps, low {_fpsLow:F0}, {_clockMhz} MHz, CPU {LastCpuLoad}%, GPU {LastGpu?.LoadPct ?? 0}%)");
+            ApplyBudget(want);
         }
-        if (_fpsAvg is not double fps || _fpsLow is not double low)
+        while (_gov.TryNextDecision(out var d))
         {
-            // Not presenting right now (menu pause, alt-tab) - hold. If we never see frames, fall back.
-            if (++_noFpsSeconds >= 20) SwitchToPerformance(_fps.IsRunning
-                ? "its frame rate can't be measured"
-                : "its frame rate can't be measured (FPS monitor " + _fps.Status + ")");
-            return;
-        }
-        _noFpsSeconds = 0;
-
-        // On target = what the player asked for. A game with a frame cap at the target (PoE2 at 60, 2026-12-17)
-        // can never exceed it, so "tight" must not demand headroom above the target: with the old fps < 66 rule
-        // it was always tight, went to Turbo at full power and kept the fans at 6300 rpm all session.
-        bool onTarget = fps >= target * 0.97 && low >= target * 0.85;
-        bool tight = !onTarget;
-        bool comfy = fps > target * 1.30 && low >= target * 0.95;
-        // Loading screens and cut scenes draw a handful of frames whatever the power: not a sign of struggling.
-        // But only for 30 s: DOOM ran at ~23 fps for minutes (2026-12-25) and "loading" froze every correction.
-        _lowFpsSeconds = fps < target * 0.5 ? _lowFpsSeconds + 1 : 0;
-        // Menus are the opposite: Kingdom Come's draws 1100+ fps. Neither says anything about power, so neither is measured.
-        bool loading = (fps < target * 0.5 && _lowFpsSeconds < 30) || fps > target * 4;
-        _tightSeconds = tight ? _tightSeconds + 1 : 0;
-        _comfySeconds = comfy ? _comfySeconds + 1 : 0;
-        _onTargetSeconds = onTarget ? _onTargetSeconds + 1 : 0;
-        double since = (DateTime.Now - _lastBudgetChange).TotalSeconds;
-        bool atWall = t != null && t.TctlValue >= _appliedTctl - 1 && LastCpuLoad >= GamingLoadPct;
-        _wallSeconds = atWall ? _wallSeconds + 1 : 0;
-
-        // The spare frames that got the budget cut are gone (a menu or intro ended, the game began): undo the whole run of
-        // cuts at once. Deliberately before the "loading" rule: giving power back is harmless.
-        if (_spareFromW is int spare)
-        {
-            if (_budgetW >= spare) _spareFromW = null;
-            else if (_tightSeconds >= 2 && _step == null)
-            {
-                int cut = _budgetW;
-                _spareFromW = null;
-                _lastStepWasProbe = false;
-                ApplyBudget(spare);
-                BudgetEvent("action", $"FPS fell to {fps:F0} (1% low {low:F0}) at {cut} W: back to {_budgetW} W");
-                Log.Write($"Spare-fps cuts undone: {fps:F1} fps, low {low:F1} at {cut} W -> {_budgetW} W");
-                return;
-            }
-            // A minute on target without frames to spare: this budget has proven itself in the game.
-            else if (onTarget && !comfy && since >= 60) _spareFromW = null;
-        }
-        bool mayCut = !loading && DateTime.Now >= _noCutsUntil;
-
-        // Samples at the current budget once it has settled: the baseline for the next measured power step.
-        if (since >= SettleSeconds && !loading && _step == null)
-        {
-            _atBudget.Add((fps, low));
-            if (_atBudget.Count > 15) _atBudget.RemoveAt(0);
+            Log.Write("Governor: " + d.Text);
+            if (d.Kind == "action" || (DateTime.Now - _lastDecisionEvent).TotalSeconds >= 20) { _lastDecisionEvent = DateTime.Now; AddEvent(d.Kind, d.Text); }
         }
 
-        // Max performance (no budget, undervolt, steady clocks) is only a candidate at the temperature limit, or at
-        // full power when the last measured step up still bought frames, and even then it is tried and measured
-        // first (A/B/A): it is kept only if it gives more frames. At full power with no gain from the last step,
-        // more power buys nothing: stay efficient.
-        if (tight && !loading && _step == null && (atWall || (_budgetW >= MaxBudgetW && _lastUpGained)))
+        // Full power, at the temperature limit and still short: the undervolt is what can still help (its own gate decides when).
+        bool push = _gov.ShortAtFullPower && _gameForeground && t.TctlValue >= _appliedTctl - 1;
+        _pushSeconds = push ? _pushSeconds + 1 : 0;
+        // Only a game that holds its target again ends this: switching a deep undervolt on and off with every power test is a crash risk.
+        bool fine = _fpsAvg is double f && _fpsLow is double l && f >= _config.TargetFps * 0.97 && l >= _config.TargetFps * 0.85;
+        _easeSeconds = fine ? _easeSeconds + 1 : 0;
+        if (_strategy == Strategy.Efficient && _pushSeconds >= 10)
         {
-            if (++_maxedSeconds >= 10 && DateTime.Now >= _perfNoGainUntil && _atBudget.Count >= 5)
-            {
-                StartPerfTrial(atWall
-                    ? $"under {target} fps at the CPU's {_appliedTctl}°C limit"
-                    : $"under {target} fps at full power");
-                return;
-            }
+            _strategy = Strategy.Performance;
+            AddEvent("action", $"{ActiveGame}: under {_config.TargetFps} fps at the CPU's {_appliedTctl}°C limit. Full power, undervolt when the CPU is busy enough.");
         }
-
-        if (_step != null)
-        {
-            if (since >= SettleSeconds) EvaluateStep(fps, low, loading);
-        }
-        else if (_lastStepWasProbe && tight && !loading && _tightSeconds >= 2)
-        {
-            // An on-target probe cost frames: undo it at once instead of waiting for a measured step up, and keep
-            // away from that budget for 5 minutes. (20:57 in PoE2: a probe to 93 W left the 1% low at 32 for a minute.)
-            _lastStepWasProbe = false;
-            _probeFloorW = _budgetW;
-            _probeFloorUntil = DateTime.Now.AddMinutes(5);
-            ApplyBudget(_probeFromW);
-            BudgetEvent("action", $"{_probeFloorW} W cost frames (1% low {low:F0}): back to {_budgetW} W");
-        }
-        else if (atWall && !tight && !loading && _wallSeconds >= 3 && since >= 3 && _budgetW > SpareFloorW)
-        {
-            // At the temperature limit with frames to spare: a little less power gives steadier frames.
-            if (comfy) _spareFromW ??= _budgetW;
-            ApplyBudget(Math.Max(SpareFloorW, (int)(_budgetW * 0.94)));
-            BudgetEvent("action", $"CPU at its {_appliedTctl}°C limit: power trimmed to {_budgetW} W for steadier frames");
-        }
-        else if (tight && !loading && _tightSeconds >= 3 && since >= SettleSeconds)
-        {
-            PowerSearch(fps, low, target, atWall);   // at the temperature limit only a step down can be worth testing
-        }
-        else if (comfy && mayCut && _comfySeconds >= 5 && since >= 4 && _budgetW > SpareFloorW)
-        {
-            // Many frames can also mean a menu, so this stops at 60 % of full power; below that only the slow probes go on.
-            _lastStepWasProbe = false;
-            _spareFromW ??= _budgetW;
-            ApplyBudget(Math.Max(SpareFloorW, (int)(_budgetW * 0.92)));
-            BudgetEvent("good", $"{fps:F0} fps is plenty: power lowered to {_budgetW} W ({ModeName(_currentMode)})");
-        }
-        else if (onTarget && mayCut && low >= target * 0.9 && _onTargetSeconds >= 60 && since >= 60 && _budgetW > CutFloorW)
-        {
-            // Holding the target with margin for a minute (e.g. at a frame cap): try a little less power, and with it a
-            // quieter mode and fan curve. If FPS drops, it is undone at once and that budget is avoided for 5 minutes.
-            int next = Math.Max(CutFloorW, (int)(_budgetW * 0.95));
-            bool floorActive = DateTime.Now < _probeFloorUntil && next <= _probeFloorW;
-            if (!floorActive && next < _budgetW)
-            {
-                _lastStepWasProbe = true;
-                _probeFromW = _budgetW;
-                ApplyBudget(next);
-                BudgetEvent("good", $"Holding {target} fps: trying {_budgetW} W ({ModeName(_currentMode)}) for less heat and fan noise");
-            }
-        }
-
-        if (!tight) _maxedSeconds = 0;
-        // Remember the budget that holds the target, or, when the target is out of reach, the one past which
-        // more power stopped buying frames: the next session starts there.
-        if ((onTarget && !comfy) || (tight && _step == null && KneeHolds))
-        {
-            if (++_stableBudgetSeconds % 60 == 0) _learner.RecordEfficient(_budgetW);
-        }
+        else if (_strategy == Strategy.Performance && _easeSeconds >= 30) _strategy = Strategy.Efficient;
 
         // Firmware can rewrite power limits (e.g. after a mode change): keep our budget in place.
-        if (t != null && _capW is int c && Math.Abs(t.SlowLimit - c) > 2 && (DateTime.Now - _lastCapReassert).TotalSeconds >= 3)
+        if (_capW is int c && Math.Abs(t.SlowLimit - c) > 2 && (DateTime.Now - _lastCapReassert).TotalSeconds >= 3)
         {
             _lastCapReassert = DateTime.Now;
             _smu.SetPowerLimits(c, c, (int)(c * 1.1));
         }
     }
 
-    // ---------- power search: the most FPS for the least power when the target is out of reach ----------
-    // The old rule raised power 20 % every 2 s while under the target and then went to full Turbo with fan boost,
-    // without ever checking that the watts bought frames. BF6 (GPU-bound, ~90 % GPU load) ran 100-119 W for the
-    // same ~50 fps it got at 80-99 W. Now every step is an experiment: change the budget, measure FPS for 10 s,
-    // keep the step only if it paid (up: +3 % FPS or +5 % 1% low; down: lost at most 2 % / 3 %), else undo it.
-    // The budget where more stopped paying (the knee) is held for 1 minute, then tested again, since scenes change.
-    private sealed class PowerStep
+    // ---------- Claude ----------
+
+    private const int FirstAskSeconds = 180, ShortAskSeconds = 120, ShortAskEveryMinutes = 10, AskEveryMinutes = 20, ReviewMinSeconds = 300;
+    private bool _closing;
+    private Func<bool>? _pendingReview;
+
+    private void TrackStats()
     {
-        public int FromW, ToW;
-        public double BaseFps, BaseLow;
-        public DateTime Started = DateTime.Now;
-        public readonly List<(double Fps, double Low)> Samples = new();     // at the new budget (B)
-        public readonly List<(double Fps, double Low)> Recheck = new();     // back at the old budget (A again)
-        public bool Rechecking;
-        public bool Up => ToW > FromW;
-    }
-    private PowerStep? _step;
-    private readonly List<(double Fps, double Low)> _atBudget = new();
-    private int? _kneeW;
-    private DateTime _kneeUntil = DateTime.MinValue, _nextDownTry = DateTime.MinValue;
-    private bool _lastUpGained = true;   // until measured, assume power helps (the old behaviour)
-    // A/B/A: FPS drifts with the action (in BF6 fights two 10 s windows at the same power differ by 3 %+ a third
-    // of the time), so B is compared with the old budget measured both before and after it. Thresholds checked
-    // against Dec 2026 BF6/PoE2 session logs: wrongly keeping a useless step 3-15 % of the time, and each verdict
-    // is re-tested after 3 minutes anyway.
-    // Lag first (2026-12-18, PoE2 capped at 60): a test that adds power costs no frames, one that removes power
-    // does. The first tuning (keep up only at +12 % lows, keep down at up to -10 % lows, retry up after 3 min)
-    // ratcheted down 98 -> 88 -> 83 W, where the 1% lows sat under target 100 % of the time for 5-6 minutes,
-    // vs 27-33 % at 95-104 W. So: retry up after 1 minute on easy evidence, try down every 5 minutes on strict.
-    private const int SettleSeconds = 3, MeasureSeconds = 8, StepTimeoutSeconds = 60, KneeHoldSeconds = 60, DownTrySeconds = 300;
-    private const double MaxPlausibleRatio = 1.5;
-    // A jump this big from B alone is far above the scene noise: keep it without re-measuring A (quick start).
-    private const double ClearGain = 0.10, ClearLowGain = 0.20;
-    private const double UpKeepGain = 0.03, UpKeepLowGain = 0.05, DownMaxLoss = 0.02, DownMaxLowLoss = 0.03;
-
-    private int? _learnedStartW;
-    private int _lowFpsSeconds;
-
-    private bool KneeHolds => _kneeW is int k && DateTime.Now < _kneeUntil && _budgetW >= k;
-
-    private void ResetPowerSearch()
-    {
-        _step = null;
-        _atBudget.Clear();
-        _kneeW = null;
-        _kneeUntil = DateTime.MinValue;
-        _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);   // no cuts in the first minutes of a session
-        _lastUpGained = true;
-        _perfTrial = null;
-        _perfNoGainUntil = DateTime.MinValue;
+        if (!_gameForeground || _fpsAvg is not double fps || _fpsLow is not double low || LastTelemetry is not { } t) return;
+        if ((DateTime.Now - _foregroundSince).TotalSeconds < ForegroundSettleSeconds) return;
+        _stats.Add(_capW ?? _budgetW, fps, low, t.TctlValue, _clockMhz, LastCpuLoad, LastGpu?.LoadPct ?? 0, LastGpu?.TempC,
+            Math.Max(_acpi.GetFanRpm(AsusAcpi.FanCpu), _acpi.GetFanRpm(AsusAcpi.FanGpu)), _config.TargetFps);
+        if (!_gov.FullPower && fps >= _config.TargetFps * 0.97 && low >= _config.TargetFps * 0.85) _stats.Held(_budgetW);
     }
 
-    private void PowerSearch(double fps, double low, int target, bool atWall)
+    /// <summary>When is it worth asking? Once the game is known a little, when it keeps missing the target, and now and then.</summary>
+    private void UpdateClaude()
     {
-        if (_atBudget.Count < 5) return;   // no settled baseline at this budget yet
-        double baseFps = _atBudget.Average(x => x.Fps), baseLow = _atBudget.Average(x => x.Low);
+        if (!_config.ClaudeEnabled || _claude.Busy || _claude.Paused || _strategy == Strategy.Manual || GuardHolding || Collapsed || !_gameForeground) return;
+        // One call is kept for the review after the game.
+        if (_claude.CallsThisSession >= _config.ClaudeCallsPerSession - 1 || _stats.Seconds < FirstAskSeconds) return;
+        double minutes = (DateTime.Now - _claude.LastCall).TotalMinutes;
+        bool first = _claude.CallsThisSession == 0;
+        bool shortOfTarget = _stats.ShortStreak >= ShortAskSeconds && minutes >= ShortAskEveryMinutes;
+        if (first || shortOfTarget || minutes >= AskEveryMinutes) AskClaude();
+    }
 
-        if (_budgetW < MaxBudgetW && !KneeHolds && !atWall)
+    /// <summary>The "Ask Claude now" button.</summary>
+    public string AskClaudeNow()
+    {
+        lock (_tickLock)
         {
-            // If an on-target probe just went below what the game needs, keep away from that budget for a while.
-            if (_lastStepWasProbe)
+            if (!_config.ClaudeEnabled) return "Turn Claude on first (Game mode tab).";
+            if (ActiveGame == null) return "Start a game first.";
+            if (_claude.Busy) return "Claude is already looking.";
+            if (_stats.Seconds < 30) return "Play for half a minute first, so there is something to look at.";
+            if (_claude.CallsThisSession >= _config.ClaudeCallsPerSession) return $"That was {_config.ClaudeCallsPerSession} requests this session, your limit.";
+            _claude.Unpause();
+            return AskClaude() ? "Asking Claude…" : "Couldn't ask Claude right now.";
+        }
+    }
+
+    private object ClaudeData(string game, bool review) => new
+    {
+        game,
+        targetFps = _config.TargetFps,
+        fullPowerW = MaxBudgetW,
+        minPowerW = _config.MinPowerCapW,
+        currentPowerW = review ? (int?)null : _budgetW,
+        cpuLimitC = _config.GameTempTarget,
+        fansNow = _fanHint,
+        minutesMeasured = _stats.Seconds / 60,
+        percentUnderTarget = _stats.Seconds == 0 ? 0 : 100 * _stats.ShortSeconds / _stats.Seconds,
+        averageFps = Math.Round(_stats.AvgFps, 1),
+        averageLow = Math.Round(_stats.AvgLow, 1),
+        averagePowerW = Math.Round(_stats.AvgW),
+        averageFanRpm = Math.Round(_stats.AvgFan),
+        costFramesAtW = _gov.NeededMoreThanW,
+        timesPowerWasGivenBack = _gov.Restores,
+        lagReports = _lagCount,
+        throttleCeilingW = _ceilingW,
+        byPower = _stats.Levels(),
+        lastMinutes = _stats.Recent(),
+        earlierTips = _learner.EarlierTips(game),
+        earlierFps = _learner.EarlierFps(game),
+    };
+
+    private bool AskClaude()
+    {
+        string game = ActiveGame ?? "";
+        return _claude.Ask(ClaudeData(game, review: false), review: false, a =>
+        {
+            lock (_tickLock)
             {
-                _probeFloorW = _budgetW;
-                _probeFloorUntil = DateTime.Now.AddMinutes(5);
+                if (ActiveGame != game) return;
+                ShowClaude(game, a);
+                _fanHint = a.Fans;
+                if (a.PowerW is int w) _gov.Suggest(Math.Clamp(w, _config.MinPowerCapW, MaxBudgetW));
+                AddEvent("info", "Claude: " + a.Note + (a.PowerW is int w2 && w2 < _budgetW ? $" Will test {w2} W." : ""));
             }
-            _lastStepWasProbe = false;
-            // Far under the target: bigger steps, so the search gets there quickly.
-            double factor = baseFps < target * 0.8 ? 1.15 : 1.10;
-            StartStep(Math.Min(MaxBudgetW, (int)(_budgetW * factor) + 3), baseFps, baseLow,
-                $"FPS {baseFps:F0} (1% low {baseLow:F0}) under {target}: testing whether more power helps");
-        }
-        else if (DateTime.Now >= _nextDownTry && _budgetW > CutFloorW)
-        {
-            // At the knee or at full power and still short: check whether less power gives the same frames.
-            // The first step down may go straight to what was enough last session; after that, 10 % at a time.
-            int down = Math.Max(CutFloorW, (int)(_budgetW * 0.90));
-            if (_learnedStartW is int ls && ls < down) { down = Math.Max(CutFloorW, ls); _learnedStartW = null; }
-            StartStep(down, baseFps, baseLow, $"FPS {baseFps:F0} at {_budgetW} W: testing whether {down} W gives the same");
-        }
+            Changed?.Invoke();
+        });
     }
 
-    private void StartStep(int toW, double baseFps, double baseLow, string why)
+    private void ReviewWithClaude(string game)
     {
-        int from = _budgetW;
-        if (toW == from) return;
-        _step = new PowerStep { FromW = from, ToW = toW, BaseFps = baseFps, BaseLow = baseLow };
-        ApplyBudget(toW);
-        if (_budgetW == from) { _step = null; return; }
-        _step.ToW = _budgetW;
-        Log.Write($"Power step {from} -> {_budgetW} W: {why}");
-    }
-
-    private void EvaluateStep(double fps, double low, bool loading)
-    {
-        var st = _step!;
-        var into = st.Rechecking ? st.Recheck : st.Samples;
-        if (!loading) into.Add((fps, low));
-        if (into.Count < MeasureSeconds)
+        if (!_config.ClaudeEnabled || _claude.Paused || _stats.Seconds < ReviewMinSeconds || game.Length == 0) return;
+        double fps = Math.Round(_stats.AvgFps, 1);
+        var data = ClaudeData(game, review: true);
+        Func<bool> ask = () => _claude.Ask(data, review: true, a =>
         {
-            if ((DateTime.Now - st.Started).TotalSeconds > StepTimeoutSeconds)
+            lock (_tickLock)
             {
-                // Loading screens or tabbing out kept us from measuring: no conclusion, back to where we were.
-                _step = null;
-                ApplyBudget(st.FromW);
-                Log.Write($"Power step {st.FromW} -> {st.ToW} W abandoned: not enough frames to measure");
+                _learner.RecordClaude(game, a, fps);
+                if (ActiveGame == null) ShowClaude(game, a);
+                AddEvent("good", $"Claude reviewed {game}: {a.Note}");
             }
-            return;
-        }
-        double f = st.Samples.Average(x => x.Fps), l = st.Samples.Average(x => x.Low);
-        // At a frame cap FPS can't rise, only the 1% lows can: a big jump there is just as clear.
-        bool clearGain = st.Up && ((f - st.BaseFps) / Math.Max(1, st.BaseFps) >= ClearGain || (l - st.BaseLow) / Math.Max(1, st.BaseLow) >= ClearLowGain);
-        if (!st.Rechecking && !clearGain)
-        {
-            // B measured: go back to A and measure it again, so drift in the scene cancels out.
-            st.Rechecking = true;
-            ApplyBudget(st.FromW);
-            return;
-        }
-
-        if (st.Rechecking)
-        {
-            st.BaseFps = (st.BaseFps + st.Recheck.Average(x => x.Fps)) / 2;
-            st.BaseLow = (st.BaseLow + st.Recheck.Average(x => x.Low)) / 2;
-        }
-        // A 10-25 % power step can't change FPS by half: a menu or loading screen got into the measurement. (Kingdom Come,
-        // 2026-12-26: "43 -> 301 fps" at 75 W was kept and left the game at 34 fps.) No conclusion: undo the step.
-        if (f > st.BaseFps * MaxPlausibleRatio)
-        {
-            _step = null;
-            ApplyBudget(st.FromW);
-            _atBudget.Clear();
-            if (!st.Up) _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);
-            Log.Write($"Power step {st.FromW} -> {st.ToW} W discarded: fps {st.BaseFps:F1} -> {f:F1} is a scene change, not power");
-            return;
-        }
-        double gain = (f - st.BaseFps) / Math.Max(1, st.BaseFps), lowGain = (l - st.BaseLow) / Math.Max(1, st.BaseLow);
-        _step = null;
-        // A step that paid is (re)applied; otherwise the old budget stays, and its fresh samples are the baseline.
-        bool keep = clearGain || (st.Up ? gain >= UpKeepGain || lowGain >= UpKeepLowGain : -gain <= DownMaxLoss && -lowGain <= DownMaxLowLoss);
-        ApplyBudget(keep ? st.ToW : st.FromW);
-        _atBudget.Clear(); _atBudget.AddRange(keep || !st.Rechecking ? st.Samples : st.Recheck);
-
-        if (st.Up)
-        {
-            if (keep)
-            {
-                _lastUpGained = true;
-                _kneeW = null;
-                BudgetEvent("action", $"{st.FromW} -> {st.ToW} W bought frames ({st.BaseFps:F0} -> {f:F0} fps): keeping {st.ToW} W");
-            }
-            else
-            {
-                _lastUpGained = false;
-                _kneeW = st.FromW;
-                _kneeUntil = DateTime.Now.AddSeconds(KneeHoldSeconds);
-                _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);
-                _maxedSeconds = 0;
-                BudgetEvent("good", $"{st.ToW} W gave {f:F0} fps vs {st.BaseFps:F0} at {st.FromW} W: more power doesn't help, staying at {st.FromW} W ({ModeName(_currentMode)})");
-            }
-            Log.Write($"Power step up {st.FromW} -> {st.ToW} W: fps {st.BaseFps:F1} -> {f:F1}, low {st.BaseLow:F1} -> {l:F1} -> {(_budgetW == st.ToW ? "kept" : "undone")}");
-        }
-        else
-        {
-            bool sameFrames = keep;
-            if (sameFrames)
-            {
-                _kneeW = st.ToW;
-                _kneeUntil = DateTime.Now.AddSeconds(KneeHoldSeconds);
-                _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);
-                BudgetEvent("good", $"{st.ToW} W gives the same {f:F0} fps as {st.FromW} W: saving {st.FromW - st.ToW} W ({ModeName(_currentMode)})");
-            }
-            else
-            {
-                _kneeW = st.FromW;
-                _kneeUntil = DateTime.Now.AddSeconds(KneeHoldSeconds);
-                _nextDownTry = DateTime.Now.AddSeconds(DownTrySeconds);
-            }
-            Log.Write($"Power step down {st.FromW} -> {st.ToW} W: fps {st.BaseFps:F1} -> {f:F1}, low {st.BaseLow:F1} -> {l:F1} -> {(sameFrames ? "kept" : "undone")}");
-        }
+            Changed?.Invoke();
+        });
+        _pendingReview = ask() ? null : ask;   // still answering a question from the game: right after that
     }
 
-    // ---------- max-performance trial ----------
-    // Max performance used to switch on after 30 s under the target at the temperature limit and then usually stayed
-    // all session (BF6 rarely gets back above 58 fps with good lows), whether or not it bought frames. Now it is
-    // tried like any power step: baseline in efficient mode (A), max performance once the undervolt is on (B), efficient
-    // again (A), kept only if B beat the A average by +3 % FPS or +5 % 1% low (or +10 % FPS at once). If not, it is
-    // re-tried after 2 minutes, since scenes change. Trying it costs no frames: A is where the game was anyway.
-    private sealed class PerfTrial
-    {
-        public int FromBudgetW;
-        public double BaseFps, BaseLow;
-        public bool Rechecking;
-        public DateTime PhaseStarted = DateTime.Now;
-        public readonly List<(double Fps, double Low)> B = new(), A2 = new();
-    }
-    private PerfTrial? _perfTrial;
-    private DateTime _perfNoGainUntil = DateTime.MinValue;
-    private const int PerfWarmupMaxSeconds = 15, PerfRetrySeconds = 120;
-
-    private void StartPerfTrial(string why)
-    {
-        _perfTrial = new PerfTrial
-        {
-            FromBudgetW = _budgetW,
-            BaseFps = _atBudget.Average(x => x.Fps),
-            BaseLow = _atBudget.Average(x => x.Low),
-        };
-        _maxedSeconds = 0;
-        SwitchToPerformance(why, trial: true);
-        Log.Write($"Max-performance trial: {why}, baseline {_perfTrial.BaseFps:F1} fps / low {_perfTrial.BaseLow:F1} at {_budgetW} W");
-    }
-
-    private void UpdatePerfTrial()
-    {
-        var tr = _perfTrial!;
-        double phase = (DateTime.Now - tr.PhaseStarted).TotalSeconds;
-        bool measurable = _gameForeground && _fpsAvg is double fps0 && fps0 >= _config.TargetFps * 0.5 && _fpsLow != null;
-        if (phase > 60)
-        {
-            // Loading screens or tabbing out: no conclusion. Back to efficient, try again later.
-            _perfTrial = null;
-            if (_strategy == Strategy.Performance) ReturnToEfficient(tr.FromBudgetW);
-            _perfNoGainUntil = DateTime.Now.AddSeconds(60);
-            Log.Write("Max-performance trial abandoned: not enough frames to measure");
-            return;
-        }
-
-        if (!tr.Rechecking)
-        {
-            // Let max performance take full effect: the undervolt needs 10 s of heavy load.
-            bool warm = phase >= SettleSeconds && (_phase == Phase.GameUndervolted || phase >= PerfWarmupMaxSeconds);
-            if (warm && measurable) tr.B.Add((_fpsAvg!.Value, _fpsLow!.Value));
-            if (tr.B.Count < MeasureSeconds) return;
-            double fb = tr.B.Average(x => x.Fps);
-            if ((fb - tr.BaseFps) / Math.Max(1, tr.BaseFps) >= ClearGain) { FinishPerfTrial(keep: true, fb, tr.B.Average(x => x.Low)); return; }
-            tr.Rechecking = true;
-            tr.PhaseStarted = DateTime.Now;
-            ReturnToEfficient(tr.FromBudgetW);
-            return;
-        }
-
-        if (phase >= SettleSeconds && measurable) tr.A2.Add((_fpsAvg!.Value, _fpsLow!.Value));
-        if (tr.A2.Count < MeasureSeconds) return;
-        tr.BaseFps = (tr.BaseFps + tr.A2.Average(x => x.Fps)) / 2;
-        tr.BaseLow = (tr.BaseLow + tr.A2.Average(x => x.Low)) / 2;
-        double f = tr.B.Average(x => x.Fps), l = tr.B.Average(x => x.Low);
-        bool keep = (f - tr.BaseFps) / Math.Max(1, tr.BaseFps) >= UpKeepGain || (l - tr.BaseLow) / Math.Max(1, tr.BaseLow) >= UpKeepLowGain;
-        FinishPerfTrial(keep, f, l);
-    }
-
-    private void FinishPerfTrial(bool keep, double f, double l)
-    {
-        var tr = _perfTrial!;
-        _perfTrial = null;
-        Log.Write($"Max-performance trial: fps {tr.BaseFps:F1} -> {f:F1}, low {tr.BaseLow:F1} -> {l:F1} -> {(keep ? "kept" : "not worth it")}");
-        if (keep)
-        {
-            if (_strategy != Strategy.Performance) SwitchToPerformance("it gave more frames", trial: true);
-            AddEvent("warn", $"{ActiveGame}: max performance gave more frames ({tr.BaseFps:F0} -> {f:F0} fps, 1% low {tr.BaseLow:F0} -> {l:F0}). Keeping Turbo, undervolt and steady clocks.");
-        }
-        else
-        {
-            if (_strategy == Strategy.Performance) ReturnToEfficient(tr.FromBudgetW);
-            _perfNoGainUntil = DateTime.Now.AddSeconds(PerfRetrySeconds);
-            _atBudget.Clear(); _atBudget.AddRange(tr.A2);
-            AddEvent("good", $"{ActiveGame}: max performance gave {f:F0} fps vs {tr.BaseFps:F0} without it: staying at {_budgetW} W ({ModeName(_currentMode)}), trying again in 2 minutes");
-        }
-    }
-
-    /// <summary>Back to the efficient controller at the given budget, without the "frames to spare" event.</summary>
-    private void ReturnToEfficient(int budgetW)
-    {
-        _strategy = Strategy.Efficient;
-        _tightSeconds = _comfySeconds = _maxedSeconds = _onTargetSeconds = _recoverSeconds = 0;
-        _lastStepWasProbe = false;
-        _step = null;
-        ApplyBudget(budgetW);
-        if (_currentMode != ModeForBudget(_budgetW)) { _acpi.SetPerformanceMode(ModeForBudget(_budgetW)); _currentMode = ModeForBudget(_budgetW); _coolingBoost = false; }
-        if (_budgetW >= MaxBudgetW && _capW != null) RemovePowerCap(null);
-    }
-
-    private void SwitchToPerformance(string why, bool trial = false)
-    {
-        _strategy = Strategy.Performance;
-        if (_currentMode != AsusAcpi.ModeTurbo) { _acpi.SetPerformanceMode(AsusAcpi.ModeTurbo); _currentMode = AsusAcpi.ModeTurbo; _coolingBoost = false; }
-        if (_capW != null) RemovePowerCap(null);
-        _recoverSeconds = 0;
-        if (trial) BudgetEvent("action", $"{ActiveGame}: {why}. Testing whether max performance gives more frames.");
-        else AddEvent("warn", $"{ActiveGame}: {why}. Max performance: Turbo, undervolt, fans and steady clocks.");
-    }
-
-    /// <summary>
-    /// In max performance, go back to saving power once the game holds its target. (It used to need 1.5x the
-    /// target, which a game capped at the target never reaches, so it stayed in Turbo for good.) If the game
-    /// really needs full power, the efficient controller simply settles at the maximum budget.
-    /// </summary>
-    private void CheckEfficiencyReturn()
-    {
-        int target = _config.TargetFps;
-        bool spare = _gameForeground && _fpsAvg is double f && _fpsLow is double l && f >= target * 0.97 && l >= target * 0.9;
-        _recoverSeconds = spare ? _recoverSeconds + 1 : 0;
-        if (_recoverSeconds < 30) return;
-        _strategy = Strategy.Efficient;
-        _tightSeconds = _comfySeconds = _maxedSeconds = _onTargetSeconds = 0;
-        _lastStepWasProbe = false;
-        ResetPowerSearch();
-        ApplyBudget(_capW ?? MaxBudgetW);
-        AddEvent("good", $"{ActiveGame} has frames to spare ({_fpsAvg:F0} fps): back to saving power");
-    }
-
-    private void BudgetEvent(string kind, string text)
-    {
-        if ((DateTime.Now - _lastBudgetEvent).TotalSeconds < 20) return; // keep the timeline readable
-        _lastBudgetEvent = DateTime.Now;
-        AddEvent(kind, text);
-    }
+    private void ShowClaude(string game, ClaudeAdvisor.Answer a) { _claudeGame = game; _claudeNote = a.Note; if (a.Tips.Count > 0 || a.Review) _claudeTips = a.Tips; }
 
     private static string ModeName(int mode) => mode switch
     {
@@ -1350,7 +1056,7 @@ public sealed partial class GameController : IDisposable
     };
 
     private string EfficientStatus() =>
-        $"Efficient · {ModeName(_currentMode)} · {_budgetW} W budget · target {_config.TargetFps}+ fps";
+        $"{_gov.Status} · {ModeName(_currentMode)} · {_budgetW} W · target {_config.TargetFps}+ fps";
 
     // ---------- automatic game detection ----------
 
@@ -1585,45 +1291,25 @@ public sealed partial class GameController : IDisposable
                 ? $"load {LastCpuLoad}%, {_clockMhz / 1000.0:F2} GHz, no sensor reading"
                 : $"{t.TctlValue:F0}°C (limit {t.TctlLimit:F0}), {_clockMhz / 1000.0:F2} GHz, load {LastCpuLoad}%" + (_capW is int cap ? $", cap {cap} W" : "");
 
-            if (gaming && _strategy != Strategy.Manual && !GuardHolding && ChokedByOwnCap(t))
-            {
-                verdict = $"CPU was choked by D-Helper's own power cap ({facts}). Responding: back to full power.";
-                ReleaseOwnCap("lag reported");
-            }
-            else if (gaming && collapsed)
+            bool choked = gaming && ChokedByOwnCap(t);
+            if (gaming && collapsed && !choked)
             {
                 // Firmware emergency throttle: the guard has (or will in a second) set a ceiling. Don't touch caps.
                 verdict = $"CPU forced down to {_clockMhz / 1000.0:F1} GHz by the laptop's firmware ({facts}). That's the stutter, not the GPU. " +
                     (_ceilingW is int cw ? $"{ActiveGame} is now kept at {cw} W or less so it doesn't happen again. " : "") +
                     "The firmware releases the CPU by itself after about a minute.";
             }
-            else if (gaming && _strategy == Strategy.Efficient)
+            else if (gaming && _strategy != Strategy.Manual && !GuardHolding && !FpsUnmeasurable)
             {
-                // Test a clear step up, measured like any other power step. A running test of LESS power is likely the
-                // cause of the lag: drop it first. Its baseline, or the last settled one, is what more power has to beat;
-                // the current reading may be the game's background limiter (the button is on the dashboard).
-                _comfySeconds = 0;
-                double bf = _lastFgFps ?? 0, bl = _lastFgLow ?? 0;
-                if (_atBudget.Count >= 3) { bf = _atBudget.Average(x => x.Fps); bl = _atBudget.Average(x => x.Low); }
+                // Full power at once, and no savings for 10 minutes. If a saving was active it gets the blame: not that low again soon.
                 string head = (_lastFgFps is double lf ? $"{lf:F0} fps in game, " : "") + facts;
                 string gpuNote = GpuBound ? $" The GPU is {GpuLoadAvg:F0}% busy, so lighter graphics settings would help most." : "";
-                if (_step is { Up: false } down)
-                {
-                    bf = down.BaseFps; bl = down.BaseLow;
-                    _step = null;
-                    ApplyBudget(down.FromW);
-                    Log.Write($"Power step {down.FromW} -> {down.ToW} W cancelled: lag reported");
-                }
-                _nextDownTry = _noCutsUntil = DateTime.Now.AddSeconds(2 * DownTrySeconds);   // no cuts for a while after a lag report
-                if (_step != null || _perfTrial != null)
-                    verdict = $"{head}. A test of more power is already running.{gpuNote}";
-                else if (_budgetW < MaxBudgetW)
-                {
-                    StartStep(Math.Min(MaxBudgetW, (int)(_budgetW * 1.25) + 5), bf, bl, "lag reported");
-                    verdict = $"{head}. Responding: power raised to {_budgetW} W ({ModeName(_currentMode)}), kept if it buys frames.{gpuNote}";
-                }
-                else
-                    verdict = $"{head}. Already at full power ({_budgetW} W).{gpuNote}";
+                bool saving = !_gov.FullPower;
+                _gov.RestoreNow(DateTime.Now, 600, blameBudget: saving);
+                ApplyBudget(MaxBudgetW);
+                verdict = saving
+                    ? $"{head}. Responding: full power ({_budgetW} W) for at least 10 minutes.{gpuNote}"
+                    : $"{head}. Already at full power ({_budgetW} W); it stays there for 10 minutes.{gpuNote}";
             }
             else if (gaming && ownCapHolding && LastCpuLoad >= GamingLoadPct)
             {
@@ -1739,19 +1425,11 @@ public sealed partial class GameController : IDisposable
                 SetHealth(Health.Optimal, _capW != null ? "Steady speed" : "Full speed",
                     $"{fps:F0} fps (1% low {low:F0}). This game needs max performance to stay above {target}.");
             }
-            else if (_perfTrial != null)
+            else if (!_gov.FullPower || !_gov.ShortAtFullPower)
             {
-                SetHealth(Health.Watch, "Testing power",
-                    $"{fps:F0} fps (1% low {low:F0}), under your {target} fps target: measuring whether max performance (undervolt, no power budget) gives more frames than {_perfTrial.FromBudgetW} W in efficient mode.");
-            }
-            else if (_strategy == Strategy.Efficient)
-            {
-                SetHealth(Health.Watch, _step != null ? "Testing power" : KneeHolds ? "Best for the power" : "Adding power",
-                    _step != null
-                        ? $"{fps:F0} fps (1% low {low:F0}), under your {target} fps target: measuring whether {_step.ToW} W gives more frames than {_step.FromW} W."
-                        : KneeHolds
-                            ? $"{fps:F0} fps (1% low {low:F0}) at {watts}: more power didn't raise FPS here, so D-Helper stays at {_budgetW} W ({ModeName(_currentMode)}). The GPU or the game is the limit; lower graphics settings to get closer to {target}."
-                            : $"{fps:F0} fps (1% low {low:F0}) is under your {target} fps target: adding power step by step and checking each step pays.");
+                SetHealth(Health.Watch, _gov.FullPower ? "Checking" : "Saving power",
+                    $"{fps:F0} fps (1% low {low:F0}), target {target}. " + (_gov.FullPower ? "At full power, measuring."
+                        : $"{_budgetW} W ({ModeName(_currentMode)}) gave as many frames as full power here; power comes back the moment that changes."));
             }
             else
             {
@@ -1910,7 +1588,7 @@ public sealed partial class GameController : IDisposable
         {
             string path = Path.Combine(AppConfig.Folder, $"session-{DateTime.Now:yyyyMMdd-HHmmss}-{Path.GetFileNameWithoutExtension(game)}.csv");
             _csv = new StreamWriter(path) { AutoFlush = true };
-            _csv.WriteLine("time,cpu_load,clock_mhz,tctl,tctl_limit,stapm_w,slow_w,fast_w,undervolt_on,cooling_boost,fan_cpu_rpm,fan_gpu_rpm,power_cap_w,lag,fps,fps_low,strategy,mode,budget_w,foreground,gpu_temp,quiet_fans");
+            _csv.WriteLine("time,cpu_load,clock_mhz,tctl,tctl_limit,stapm_w,slow_w,fast_w,undervolt_on,cooling_boost,fan_cpu_rpm,fan_gpu_rpm,power_cap_w,lag,fps,fps_low,strategy,mode,budget_w,foreground,gpu_temp,quiet_fans,gpu_load");
         }
         catch { _csv = null; }
     }
@@ -1925,15 +1603,17 @@ public sealed partial class GameController : IDisposable
             _acpi.GetFanRpm(AsusAcpi.FanCpu), _acpi.GetFanRpm(AsusAcpi.FanGpu),
             _capW?.ToString() ?? "", _lagMark ? 1 : 0,
             _fpsAvg?.ToString("F1") ?? "", _fpsLow?.ToString("F1") ?? "", _strategy, ModeName(_currentMode), _budgetW,
-            _gameForeground ? 1 : 0, LastGpu?.TempC?.ToString("F0") ?? "", _quietFans ? 1 : 0));
+            _gameForeground ? 1 : 0, LastGpu?.TempC?.ToString("F0") ?? "", _quietFans ? 1 : 0, LastGpu?.LoadPct ?? 0));
         _lagMark = false;
     }
 
     public void Dispose()
     {
         _timer.Dispose();
+        _claude.Dispose();
         lock (_tickLock)
         {
+            _closing = true;
             if (_phase is Phase.GameIdle or Phase.GameUndervolted) LeaveGame("D-Helper closing");
             SafeRevert();
             _csv?.Dispose();

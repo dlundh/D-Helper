@@ -37,6 +37,11 @@ public sealed class CapLearner
         public int? EfficientBudgetW { get; set; }   // least power that held the FPS target last time
         public int? CeilingW { get; set; }           // above this the firmware hard-throttled the CPU (0.4 GHz)
         public int? CeilingTriggerW { get; set; }    // lowest peak that set off such a throttle
+        public int? NeededMoreThanW { get; set; }    // highest power that demonstrably cost frames last time
+        public string? ClaudeFans { get; set; }      // from Claude's last review of this game
+        public string? ClaudeNote { get; set; }
+        public List<ClaudeAdvisor.Tip>? ClaudeTips { get; set; }
+        public double? ClaudeFps { get; set; }       // average FPS of the session those tips came from
         public int Sessions { get; set; }
         public DateTime Updated { get; set; }
         public Dictionary<int, CapStat> Stats { get; set; } = new();
@@ -170,6 +175,31 @@ public sealed class CapLearner
         if (_profile == null) return;
         _profile.EfficientBudgetW = _profile.EfficientBudgetW is int old ? (int)Math.Round(old * 0.7 + budgetW * 0.3) : budgetW;
         _profile.Updated = DateTime.Now;
+        Save();
+    }
+
+    public int? NeededMoreThan(string game) => _store.Games.TryGetValue(game, out var p) ? p.NeededMoreThanW : null;
+
+    /// <summary>End of a session: what held the frames, and what didn't.</summary>
+    public void RecordGovernor(int? heldW, int? neededMoreThanW)
+    {
+        if (_profile == null) return;
+        if (neededMoreThanW != null) _profile.NeededMoreThanW = neededMoreThanW;
+        if (heldW is int w) RecordEfficient(w);
+    }
+
+    public (string Fans, string? Note, IReadOnlyList<ClaudeAdvisor.Tip> Tips) ClaudeAdvice(string game) =>
+        _store.Games.TryGetValue(game, out var p) ? (p.ClaudeFans ?? "auto", p.ClaudeNote, p.ClaudeTips ?? new()) : ("auto", null, Array.Empty<ClaudeAdvisor.Tip>());
+
+    public IReadOnlyList<ClaudeAdvisor.Tip>? EarlierTips(string game) => _store.Games.TryGetValue(game, out var p) ? p.ClaudeTips : null;
+    public double? EarlierFps(string game) => _store.Games.TryGetValue(game, out var p) ? p.ClaudeFps : null;
+
+    public void RecordClaude(string game, ClaudeAdvisor.Answer a, double avgFps)
+    {
+        if (!_store.Games.TryGetValue(game, out var p)) return;
+        (p.ClaudeFans, p.ClaudeNote, p.ClaudeTips, p.ClaudeFps) = (a.Fans, a.Note, a.Tips.ToList(), avgFps);
+        if (a.PowerW is int w) p.EfficientBudgetW = w;
+        p.Updated = DateTime.Now;
         Save();
     }
 

@@ -134,6 +134,9 @@ public sealed class MainForm : Form
         quietFans = _config.QuietFans,
         desktopSaver = _config.DesktopSaver,
         heatGuard = _config.HeatGuard,
+        claudeEnabled = _config.ClaudeEnabled,
+        claudeModel = _config.ClaudeModel,
+        claudeCalls = _config.ClaudeCallsPerSession,
         hotkey = _hotkeyRegistered ? "Ctrl+Alt+L" : null,
         runAtLogin = AppConfig.RunAtLogin,
         applyOnStart = _config.ApplyOnStartup,
@@ -158,6 +161,7 @@ public sealed class MainForm : Form
             events =s.Events.Select(e => new { time = e.Time.ToString("HH:mm:ss"), e.Kind, e.Text }),
             advice = s.Advice,
             s.CrashGuardMessage,
+            s.Claude,
             s.GpuTemp, s.GpuLoad, s.GpuProcess, s.GpuName, s.HeatGuard, s.GpuHotC, s.GpuCriticalC,
             logError = Log.LastError,
         });
@@ -217,6 +221,12 @@ public sealed class MainForm : Form
                 case "quietFans": _config.QuietFans = Bool(); _config.Save(); break;
                 case "targetFps": _config.TargetFps = Math.Clamp(Int(), 30, 240); _config.Save(); break;
                 case "lag": ReportLag(); break;
+                case "claudeEnabled": _config.ClaudeEnabled = Bool(); _config.Save(); break;
+                case "claudeModel":
+                    if (m.GetProperty("value").GetString() is "haiku" or "sonnet" or "opus") { _config.ClaudeModel = m.GetProperty("value").GetString()!; _config.Save(); }
+                    break;
+                case "claudeCalls": _config.ClaudeCallsPerSession = Math.Clamp(Int(), 2, 30); _config.Save(); break;
+                case "askClaude": Post(new { type = "toast", text = _game.AskClaudeNow() }); break;
                 case "resetLearning": _game.Learner.Reset(); Post(new { type = "toast", text = "Learning reset: D-Helper will learn each game again." }); break;
                 case "advice": _game.RunAdvice(m.GetProperty("id").GetString() ?? ""); PostConfig(); break;
                 case "runAtLogin": AppConfig.RunAtLogin = Bool(); PostConfig(); break;

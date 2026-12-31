@@ -36,6 +36,12 @@ public sealed class AppConfig
     public int GpuHotC { get; set; } = 85;
     public int GpuCriticalC { get; set; } = 92;
 
+    // Claude: advice through Claude Code on this PC, on the user's own Claude plan; see ClaudeAdvisor.cs.
+    public bool ClaudeEnabled { get; set; } = true;
+    public string ClaudeModel { get; set; } = "sonnet";      // haiku, sonnet or opus
+    public int ClaudeCallsPerSession { get; set; } = 8;      // per game session, review included
+    public string ClaudePath { get; set; } = "";             // only if claude.exe isn't found by itself
+
     public static string Folder =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "D-Helper");
 
