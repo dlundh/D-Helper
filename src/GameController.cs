@@ -39,7 +39,7 @@ public sealed partial class GameController : IDisposable
         float? GpuTemp, int GpuLoad, string? GpuProcess, string? GpuName, string HeatGuard, int GpuHotC, int GpuCriticalC);
 
     public sealed record ClaudeView(bool Enabled, bool Busy, bool Problem, string Status, string? Game, string? Note,
-        IReadOnlyList<ClaudeAdvisor.Tip> Tips, int Calls, int MaxCalls);
+        IReadOnlyList<ClaudeAdvisor.Tip> Tips, int Calls, int MaxCalls, bool Autopilot, string? Active, bool Testing, IReadOnlyList<HardwarePilot.Outcome> Changes);
 
     /// <summary>Efficient = hold the FPS target with the least power. Performance = the game needs everything.</summary>
     public enum Strategy { None, Efficient, Performance, Manual }   // Manual: the user picked the mode during this game
@@ -97,7 +97,16 @@ public sealed partial class GameController : IDisposable
     // Claude: advice while playing and a review afterwards
     private readonly ClaudeAdvisor _claude;
     private SessionStats _stats = new();
-    private string _fanHint = "auto";
+    private readonly HardwarePilot _pilot = new();
+    private string FanHint => _pilot.Current.Fans;
+    /// <summary>The player's own limits, or gentler ones Claude chose.</summary>
+    private int CpuLimitC => _pilot.Current.CpuLimitC is int c ? Math.Clamp(c, 75, Math.Max(75, _config.GameTempTarget)) : _config.GameTempTarget;
+    private int GameUndervolt => _pilot.Current.Undervolt is int u ? Math.Clamp(u, Math.Min(0, _config.GameUndervolt), 0) : _config.GameUndervolt;
+    /// <summary>
+    /// What counts as hot for the fans. A CPU held at a lower limit on purpose sits right at that limit without being hot, so
+    /// the player's limit decides, not Claude's: otherwise a lower limit would mean louder fans.
+    /// </summary>
+    private int HeatLimitC => ActiveGame != null && _strategy != Strategy.Manual ? Math.Max(_appliedTctl, _config.GameTempTarget) : _appliedTctl;
     private string? _claudeGame, _claudeNote;
     private IReadOnlyList<ClaudeAdvisor.Tip> _claudeTips = Array.Empty<ClaudeAdvisor.Tip>();
     private long _prevIdle, _prevTotal;
@@ -134,7 +143,7 @@ public sealed partial class GameController : IDisposable
     // their maximum (~6300 rpm) from ~77 °C, 15 °C below the limit (PoE2, 2026-12-19). This one ramps gently
     // (55 % at 80 °C) and still reaches 100 % at 93 °C, so it settles a few degrees hotter instead of running flat out.
     private static readonly byte[] QuietCurve = { 50, 60, 68, 74, 80, 85, 89, 93, 20, 28, 36, 45, 55, 70, 88, 100 };
-    private const int QuietHintMarginC = 7, QuietEnterMarginC = 12, QuietExitMarginC = 4, QuietEnterSeconds = 30, QuietExitSeconds = 3;
+    private const int QuietHintMarginC = 6, QuietEnterMarginC = 12, QuietExitMarginC = 4, QuietEnterSeconds = 30, QuietExitSeconds = 3;
     private const int QuietGpuEnterMarginC = 10, QuietGpuExitMarginC = 5, QuietRetrySeconds = 180, QuietReassertSeconds = 15;
     private bool _quietFans;
     private int _quietOkSeconds, _quietHotSeconds;
@@ -186,7 +195,8 @@ public sealed partial class GameController : IDisposable
                 _gameForeground,
                 _lastFgFps, _lastFgLow, _lastFgFps != null ? (int)(DateTime.Now - _lastFgTime).TotalSeconds : null,
                 _events.ToList(), _advice.ToList(), CrashGuardMessage,
-                new ClaudeView(_config.ClaudeEnabled, _claude.Busy, _claude.Problem, _claude.Status, _claudeGame, _claudeNote, _claudeTips, _claude.CallsThisSession, _config.ClaudeCallsPerSession),
+                new ClaudeView(_config.ClaudeEnabled, _claude.Busy, _claude.Problem, _claude.Status, _claudeGame, _claudeNote, _claudeTips, _claude.CallsThisSession, _config.ClaudeMaxCalls,
+                    _config.ClaudeAutopilot, ActiveGame != null && _pilot.Current != HardwarePilot.Plan.Default ? HardwarePilot.Describe(HardwarePilot.Plan.Default, _pilot.Current) : null, _pilot.Testing, _pilot.Outcomes.TakeLast(4).Reverse().ToList()),
                 LastGpu?.TempC, LastGpu?.LoadPct ?? 0, LastGpu?.TopProcess, LastGpu?.Name, Guard.ToString(), _config.GpuHotC, _config.GpuCriticalC);
         }
     }
@@ -303,6 +313,7 @@ public sealed partial class GameController : IDisposable
                     else UpdateBudget();
                     if (!Collapsed && !GuardHolding && !manual) UpdateCeilingRecovery();
                     ReassertCeiling();
+                    UpdatePilot();
                     UpdateClaude();
                     WriteCsv();
                     string fps = _fpsAvg is double f ? $"{f:F0} fps · " : "";
@@ -415,8 +426,13 @@ public sealed partial class GameController : IDisposable
         int? perfStart = _learner.BeginSession(game, Math.Min(_origSlowW - 1, _ceilingW ?? int.MaxValue), _config.MinPowerCapW); // top probe ≈ uncapped
         if (_ceilingW is int cw && cw < _origSlowW) _smu.SetPowerLimits(cw, cw, (int)(cw * 1.1));
         _learnedStartCap = _config.SteadyClocks ? perfStart : null;
-        _smu.SetTctlLimit(_config.GameTempTarget);
-        _appliedTctl = _config.GameTempTarget;
+        var (plan, planFps) = _learner.KeptPlan(game);
+        bool autopilot = _config.ClaudeEnabled && _config.ClaudeAutopilot;
+        _pilot.Start(autopilot && plan != null ? Bounded(plan) : null, planFps);
+        if (autopilot && _learner.TakeNextPlan(game) is { } next) _pilot.Propose(Bounded(next));   // from Claude's review: tested like any change
+        _smu.SetTctlLimit(CpuLimitC);
+        _appliedTctl = CpuLimitC;
+        _lastReassert = DateTime.Now;
         _highLoadSeconds = _lowLoadSeconds = _hotSeconds = _coolSeconds = _throttleSeconds = 0;
         _noFpsSeconds = _pushSeconds = _easeSeconds = 0;
         _loadHistory.Clear();
@@ -438,9 +454,15 @@ public sealed partial class GameController : IDisposable
         ApplyBudget(_budgetW);
         _stats = new SessionStats();
         _claude.NewSession();
-        (_fanHint, _claudeNote, _claudeTips) = _learner.ClaudeAdvice(game);
+        (_claudeNote, _claudeTips) = _learner.ClaudeAdvice(game);
+        _checkAgainAt = DateTime.MaxValue;
+        _wokenFor = null;
+        _wokenAt.Clear();
+        _freezes.Clear();
+        _freezeSeconds = _fullFanSeconds = 0;
+        _powerAfterPlan = null;
         _claudeGame = game;
-        Log.Write($"Game mode: {game} started -> efficient, budget {_budgetW} W, Tctl target {_config.GameTempTarget}°C");
+        Log.Write($"Game mode: {game} started -> efficient, budget {_budgetW} W, Tctl target {CpuLimitC}°C, plan {_pilot.Current}");
         AddEvent("action", learnedBudget != null
             ? $"{game} detected: starting at full power ({_budgetW} W), aiming for {_config.TargetFps}+ fps; {learnedBudget} W was enough last time and is tested first"
             : $"{game} detected: aiming for {_config.TargetFps}+ fps with as little power as possible");
@@ -480,15 +502,15 @@ public sealed partial class GameController : IDisposable
 
     private bool ApplyGameUndervolt(string why)
     {
-        if (_config.GameUndervolt >= 0) return false;
-        File.WriteAllText(MarkerPath, $"{_config.GameUndervolt} {DateTime.Now:o}");
-        if (_smu.SetCurveOptimizerAll(_config.GameUndervolt) != 1)
+        if (GameUndervolt >= 0) return false;
+        File.WriteAllText(MarkerPath, $"{GameUndervolt} {DateTime.Now:o}");
+        if (_smu.SetCurveOptimizerAll(GameUndervolt) != 1)
         {
             File.Delete(MarkerPath);
             return false;
         }
         _uvAppliedAt = DateTime.Now;
-        _appliedUv = _config.GameUndervolt;
+        _appliedUv = GameUndervolt;
         _phase = Phase.GameUndervolted;
         AddEvent("good", $"Undervolt {_appliedUv} applied ({why})");
         return true;
@@ -540,10 +562,11 @@ public sealed partial class GameController : IDisposable
     /// </summary>
     private void ApplyLiveChanges()
     {
-        int target = _config.GameTempTarget;
+        int target = CpuLimitC;
         if (target != _appliedTctl && _smu.SetTctlLimit(target) == 1)
         {
             _appliedTctl = target;
+            _lastReassert = DateTime.Now;   // the next reading may still show the old limit: that isn't the firmware
             AddEvent("action", $"CPU limit now {target}°C");
         }
 
@@ -561,7 +584,7 @@ public sealed partial class GameController : IDisposable
             }
         }
 
-        int uv = _config.GameUndervolt;
+        int uv = GameUndervolt;
         if (_phase == Phase.GameUndervolted && uv != _appliedUv)
         {
             if (uv >= 0)
@@ -619,8 +642,8 @@ public sealed partial class GameController : IDisposable
         float? gpu = LastGpu?.TempC;
         bool turbo = _currentMode == AsusAcpi.ModeTurbo;
         bool guardFree = Guard == GuardState.Normal;   // the heat guard's own curve wins
-        bool allowed = _config.QuietFans && _fanHint != "cool" && turbo && !_coolingBoost && guardFree;
-        bool cpuHot = t.TctlValue >= _appliedTctl - QuietExitMarginC || t.ThermalLimited;
+        bool allowed = _config.QuietFans && FanHint != "cool" && turbo && !_coolingBoost && guardFree;
+        bool cpuHot = t.TctlValue >= HeatLimitC - QuietExitMarginC;
         bool gpuHot = gpu is float g && g >= _config.GpuHotC - QuietGpuExitMarginC;
 
         if (_quietFans)
@@ -642,7 +665,7 @@ public sealed partial class GameController : IDisposable
         }
 
         // Claude may ask for quiet: then a smaller margin is enough to try it. When to stop never changes.
-        bool cool = t.TctlValue < _appliedTctl - (_fanHint == "quiet" ? QuietHintMarginC : QuietEnterMarginC) && (gpu is not float g2 || g2 < _config.GpuHotC - QuietGpuEnterMarginC);
+        bool cool = t.TctlValue < HeatLimitC - (FanHint == "quiet" ? QuietHintMarginC : QuietEnterMarginC) && (gpu is not float g2 || g2 < _config.GpuHotC - QuietGpuEnterMarginC);
         _quietOkSeconds = allowed && cool ? _quietOkSeconds + 1 : 0;
         if (_quietOkSeconds >= QuietEnterSeconds && DateTime.Now >= _quietRetryAt)
         {
@@ -657,8 +680,8 @@ public sealed partial class GameController : IDisposable
     /// <summary>Going (back) to Turbo for more power is no reason to roar if it's cool: start on the quiet curve, not after 30 s of noise.</summary>
     private void KeepQuiet()
     {
-        if (_currentMode != AsusAcpi.ModeTurbo || !_config.QuietFans || _fanHint == "cool" || Guard != GuardState.Normal || DateTime.Now < _quietRetryAt) return;
-        if (LastTelemetry is not { } t || t.TctlValue >= _appliedTctl - QuietEnterMarginC) return;
+        if (_currentMode != AsusAcpi.ModeTurbo || !_config.QuietFans || FanHint == "cool" || Guard != GuardState.Normal || DateTime.Now < _quietRetryAt) return;
+        if (LastTelemetry is not { } t || t.TctlValue >= HeatLimitC - QuietEnterMarginC) return;
         if (LastGpu?.TempC is float g && g >= _config.GpuHotC - QuietGpuEnterMarginC) return;
         _acpi.SetFanCurves(QuietCurve);
         _quietFans = true;
@@ -814,7 +837,14 @@ public sealed partial class GameController : IDisposable
         }
     }
 
-    private static int ModeForBudget(int watts) =>
+    /// <summary>At full power always Turbo; below it Claude's choice, or what fits the power.</summary>
+    private int ModeForBudget(int watts) =>
+        watts >= MaxBudgetW ? AsusAcpi.ModeTurbo : _pilot.Current.Mode switch
+        {
+            "silent" => AsusAcpi.ModeSilent, "balanced" => AsusAcpi.ModeBalanced, "turbo" => AsusAcpi.ModeTurbo, _ => AutoMode(watts),
+        };
+
+    private static int AutoMode(int watts) =>
         watts <= 45 ? AsusAcpi.ModeSilent : watts <= 85 ? AsusAcpi.ModeBalanced : AsusAcpi.ModeTurbo;
 
     /// <summary>One number drives everything: the performance mode (and with it the fan curve) and the CPU power cap.</summary>
@@ -948,9 +978,68 @@ public sealed partial class GameController : IDisposable
 
     // ---------- Claude ----------
 
-    private const int FirstAskSeconds = 180, ShortAskSeconds = 120, ShortAskEveryMinutes = 10, AskEveryMinutes = 20, ReviewMinSeconds = 300;
+    private const int FirstAskSeconds = 60, ReviewMinSeconds = 300;
+    private const double UrgentGapMinutes = 1.5, SameReasonGapMinutes = 15, SparingGapMinutes = 8;
+    private readonly Dictionary<string, DateTime> _wokenAt = new();   // old news doesn't wake Claude again: it plans its own next look
     private bool _closing;
     private Func<bool>? _pendingReview;
+    private DateTime _checkAgainAt = DateTime.MaxValue, _throttledAt = DateTime.MinValue;
+    private string? _wokenFor;
+    private int _freezeSeconds, _fullFanSeconds;
+    private int? _powerAfterPlan;
+    private readonly List<object> _freezes = new();
+    private int FanRpm => Math.Max(_acpi.GetFanRpm(AsusAcpi.FanCpu), _acpi.GetFanRpm(AsusAcpi.FanGpu));
+
+    /// <summary>Carries out Claude's settings and lets the pilot judge them, every second.</summary>
+    private void UpdatePilot()
+    {
+        // Freezes: in front, but nothing drawn for a while. Worth telling Claude; also not a moment to judge anything.
+        bool settled = _gameForeground && (DateTime.Now - _foregroundSince).TotalSeconds >= ForegroundSettleSeconds;
+        if (settled && _fpsAvg == null) _freezeSeconds++;
+        else
+        {
+            if (_freezeSeconds >= 3 && _stats.Seconds > 0)
+            {
+                _freezes.Add(new { time = DateTime.Now.ToString("HH:mm:ss"), seconds = _freezeSeconds + 3, cpuGhz = Math.Round(_clockMhz / 1000.0, 1), cpuLoad = LastCpuLoad, gpuLoad = LastGpu?.LoadPct ?? 0 });
+                if (_freezes.Count > 8) _freezes.RemoveAt(0);
+            }
+            _freezeSeconds = 0;
+        }
+        _fullFanSeconds = Guard == GuardState.Fans || _coolingBoost ? _fullFanSeconds + 1 : 0;
+        if (Collapsed) _throttledAt = DateTime.Now;
+
+        if (_strategy == Strategy.Manual || !_config.ClaudeEnabled || !_config.ClaudeAutopilot || LastTelemetry is not { } t) return;
+        bool wasTesting = _pilot.Testing;
+        var was = _pilot.Current;
+        bool changed = _pilot.Tick(new HardwarePilot.Reading(DateTime.Now, _fpsAvg, _fpsLow, FanRpm, t.SlowValue, t.TctlValue,
+            settled && !Collapsed && !GuardHolding && GovernorQuiet, _config.TargetFps));
+        if (_pilot.Testing) _gov.Postpone(DateTime.Now.AddSeconds(5));   // one experiment at a time
+        if (!changed) return;
+
+        if (_pilot.Rechecking || _pilot.Rechecked) Log.Write($"Pilot: {(_pilot.Rechecking ? "checking whether" : "confirmed:")} {(_pilot.Rechecking ? was : _pilot.Current)} still costs no frames");
+        else if (_pilot.Testing) AddEvent("action", $"Claude: {HardwarePilot.Describe(was, _pilot.Current)} (testing)");
+        else if (_pilot.Last is { } o)
+        {
+            AddEvent(o.Result == "kept" ? "good" : "info", $"Claude's change ({o.Change}) {o.Result}: {o.FpsBefore:F0} -> {o.FpsAfter:F0} fps, fans {o.FanBefore} -> {o.FanAfter} rpm");
+            ClaudeAdvisor.LogAction("result", $"{o.Change} | {o.Result} | fps {o.FpsBefore}->{o.FpsAfter} low {o.LowBefore}->{o.LowAfter} fan {o.FanBefore}->{o.FanAfter} W {o.PowerBefore}->{o.PowerAfter}");
+            if (wasTesting ? o.Result == "kept" : true) _learner.RecordPlan(ActiveGame ?? "", _pilot.Current, _pilot.KeptFps);
+        }
+        if (!_pilot.Testing && _powerAfterPlan is int w) { _powerAfterPlan = null; _gov.Suggest(w); }
+        ApplyBudget(_budgetW);   // the mode may have changed; the CPU limit and undervolt follow in ApplyLiveChanges
+    }
+
+    /// <summary>False while the governor is moving power around: such seconds would blame the wrong change.</summary>
+    private bool GovernorQuiet => _strategy != Strategy.Manual && !_gov.Busy;
+
+    /// <summary>The "Claude controls the hardware" switch.</summary>
+    public void AutopilotChanged()
+    {
+        lock (_tickLock)
+        {
+            if ((_config.ClaudeEnabled && _config.ClaudeAutopilot) || ActiveGame == null) return;
+            if (_pilot.Reset()) { ApplyBudget(_budgetW); AddEvent("info", "Claude's hardware settings are off: back to D-Helper's own"); }
+        }
+    }
 
     private void TrackStats()
     {
@@ -961,16 +1050,33 @@ public sealed partial class GameController : IDisposable
         if (!_gov.FullPower && fps >= _config.TargetFps * 0.97 && low >= _config.TargetFps * 0.85) _stats.Held(_budgetW);
     }
 
-    /// <summary>When is it worth asking? Once the game is known a little, when it keeps missing the target, and now and then.</summary>
+    /// <summary>When to wake Claude: soon after the start, when something goes wrong, and when Claude itself asked to look again.</summary>
     private void UpdateClaude()
     {
         if (!_config.ClaudeEnabled || _claude.Busy || _claude.Paused || _strategy == Strategy.Manual || GuardHolding || Collapsed || !_gameForeground) return;
+        if (_pilot.Testing || _pilot.Pending) return;   // see what the last change did first
         // One call is kept for the review after the game.
-        if (_claude.CallsThisSession >= _config.ClaudeCallsPerSession - 1 || _stats.Seconds < FirstAskSeconds) return;
+        if (_claude.CallsThisSession >= _config.ClaudeMaxCalls - 1 || _stats.Seconds < FirstAskSeconds) return;
         double minutes = (DateTime.Now - _claude.LastCall).TotalMinutes;
-        bool first = _claude.CallsThisSession == 0;
-        bool shortOfTarget = _stats.ShortStreak >= ShortAskSeconds && minutes >= ShortAskEveryMinutes;
-        if (first || shortOfTarget || minutes >= AskEveryMinutes) AskClaude();
+
+        bool News(string reason) => !_wokenAt.TryGetValue(reason, out var at) || (DateTime.Now - at).TotalMinutes >= SameReasonGapMinutes;
+        string? why = null;
+        void Consider(bool happened, string reason) { if (why == null && happened && News(reason)) why = reason; }
+        Consider(_claude.CallsThisSession == 0, "first look at this session");
+        Consider((DateTime.Now - _throttledAt).TotalMinutes < 1, "the laptop's firmware just throttled the CPU hard");
+        Consider(_stats.ShortStreak >= 30, "the game has been under its target for a while");
+        Consider(_freezes.Count >= 2 && _freezeSeconds == 0, "the game froze more than once");
+        Consider(_fullFanSeconds >= 60, "the fans have been at maximum for over a minute");
+        if (why == null || minutes < UrgentGapMinutes)
+        {
+            // Past half of the requests, spread the rest out so there are some left later in the evening.
+            bool sparing = _claude.CallsThisSession > _config.ClaudeMaxCalls / 2;
+            if (DateTime.Now < _checkAgainAt || (sparing && minutes < SparingGapMinutes)) return;
+            why = "you asked to look again now";
+        }
+        else _wokenAt[why] = DateTime.Now;
+        _wokenFor = why;
+        AskClaude();
     }
 
     /// <summary>The "Ask Claude now" button.</summary>
@@ -982,8 +1088,9 @@ public sealed partial class GameController : IDisposable
             if (ActiveGame == null) return "Start a game first.";
             if (_claude.Busy) return "Claude is already looking.";
             if (_stats.Seconds < 30) return "Play for half a minute first, so there is something to look at.";
-            if (_claude.CallsThisSession >= _config.ClaudeCallsPerSession) return $"That was {_config.ClaudeCallsPerSession} requests this session, your limit.";
+            if (_claude.CallsThisSession >= _config.ClaudeMaxCalls) return $"That was {_config.ClaudeMaxCalls} requests this session, your limit.";
             _claude.Unpause();
+            _wokenFor = "the owner pressed the button";
             return AskClaude() ? "Asking Claude…" : "Couldn't ask Claude right now.";
         }
     }
@@ -995,8 +1102,14 @@ public sealed partial class GameController : IDisposable
         fullPowerW = MaxBudgetW,
         minPowerW = _config.MinPowerCapW,
         currentPowerW = review ? (int?)null : _budgetW,
-        cpuLimitC = _config.GameTempTarget,
-        fansNow = _fanHint,
+        whyNow = review ? null : _wokenFor,
+        yourLimits = new { cpuLimitC = _config.GameTempTarget, undervolt = _config.GameUndervolt },
+        yourSettingsNow = _pilot.Current,
+        yourChanges = _pilot.Outcomes.ToList(),
+        yourSettingsAreApplied = _config.ClaudeAutopilot,
+        modeNow = ModeName(_currentMode),
+        fansAtMaximumBecauseOfHeat = Guard == GuardState.Fans,
+        freezes = _freezes.ToList(),
         minutesMeasured = _stats.Seconds / 60,
         percentUnderTarget = _stats.Seconds == 0 ? 0 : 100 * _stats.ShortSeconds / _stats.Seconds,
         averageFps = Math.Round(_stats.AvgFps, 1),
@@ -1022,13 +1135,28 @@ public sealed partial class GameController : IDisposable
             {
                 if (ActiveGame != game) return;
                 ShowClaude(game, a);
-                _fanHint = a.Fans;
-                if (a.PowerW is int w) _gov.Suggest(Math.Clamp(w, _config.MinPowerCapW, MaxBudgetW));
-                AddEvent("info", "Claude: " + a.Note + (a.PowerW is int w2 && w2 < _budgetW ? $" Will test {w2} W." : ""));
+                _checkAgainAt = DateTime.Now.AddMinutes(a.CheckAgainMinutes);
+                ClaudeAdvisor.LogAction(_config.ClaudeAutopilot ? "decision" : "suggestion", $"{_wokenFor} | power {a.PowerW?.ToString() ?? "-"} W | {a.Plan} | pause {a.PauseSavingMinutes} min | next in {a.CheckAgainMinutes} min | {a.Note}");
+                AddEvent("info", "Claude: " + a.Note);
+                if (!_config.ClaudeAutopilot || _strategy == Strategy.Manual) return;
+                _pilot.Propose(Bounded(a.Plan));
+                if (a.PauseSavingMinutes > 0) _gov.Postpone(DateTime.Now.AddMinutes(a.PauseSavingMinutes));
+                else if (a.PowerW is int w)
+                {
+                    int watts = Math.Clamp(w, _config.MinPowerCapW, MaxBudgetW);
+                    if (_pilot.Pending) _powerAfterPlan = watts; else _gov.Suggest(watts);
+                }
             }
             Changed?.Invoke();
         });
     }
+
+    /// <summary>Claude can only be gentler than the player's own settings: never hotter, never a deeper undervolt.</summary>
+    private HardwarePilot.Plan Bounded(HardwarePilot.Plan p) => p with
+    {
+        CpuLimitC = p.CpuLimitC is int c && c < _config.GameTempTarget ? Math.Max(75, c) : null,
+        Undervolt = p.Undervolt is int u && u > _config.GameUndervolt ? Math.Min(0, u) : null,
+    };
 
     private void ReviewWithClaude(string game)
     {
@@ -1041,6 +1169,7 @@ public sealed partial class GameController : IDisposable
             {
                 _learner.RecordClaude(game, a, fps);
                 if (ActiveGame == null) ShowClaude(game, a);
+                ClaudeAdvisor.LogAction("review", $"{game} | power {a.PowerW?.ToString() ?? "-"} W | {a.Plan} | {a.Note}");
                 AddEvent("good", $"Claude reviewed {game}: {a.Note}");
             }
             Changed?.Invoke();
@@ -1306,6 +1435,7 @@ public sealed partial class GameController : IDisposable
                 string gpuNote = GpuBound ? $" The GPU is {GpuLoadAvg:F0}% busy, so lighter graphics settings would help most." : "";
                 bool saving = !_gov.FullPower;
                 _gov.RestoreNow(DateTime.Now, 600, blameBudget: saving);
+                if (_pilot.Reset()) { _learner.RecordPlan(ActiveGame ?? "", HardwarePilot.Plan.Default, 0); AddEvent("action", "Claude's hardware settings are off again (lag reported)"); }
                 ApplyBudget(MaxBudgetW);
                 verdict = saving
                     ? $"{head}. Responding: full power ({_budgetW} W) for at least 10 minutes.{gpuNote}"

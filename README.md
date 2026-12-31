@@ -73,15 +73,29 @@ reach even at full power, it still saves whatever buys no frames. What was enoug
 
 ### Claude
 
-With **Let Claude advise** on (Game mode tab), D-Helper asks Claude through [Claude Code](https://claude.com/claude-code) on this
-PC, signed in with your own Claude plan (`claude auth login`), so it counts toward that plan's usage limits. It asks after 3 minutes
-of play, again when a game keeps missing its target, now and then otherwise, and once after the game (8 requests per game at most
-by default). Claude answers with a power level to test, a fan preference, and graphics settings to change:
+Claude runs the hardware while you play, through [Claude Code](https://claude.com/claude-code) on this PC, signed in with your own
+Claude plan (`claude auth login`), so it counts toward that plan's usage limits. Nobody has to approve anything. It controls:
 
-* Power suggestions go to the governor like any other saving: measured, and undone if they cost frames.
-* Graphics settings are only shown. D-Helper never edits game files.
+| Setting | Range |
+|---|---|
+| CPU power to test next | 25 W up to full power |
+| CPU temperature limit | 75 °C up to your own limit |
+| Silent / Balanced / Turbo, apart from CPU power | e.g. Turbo for the GPU with less CPU power |
+| Fans | quiet, automatic or cool |
+| Undervolt under load | your own value up to 0, never deeper |
+| Pausing the power savings, and when to look again | up to 30 minutes; every 2–20 minutes |
+
+Claude is woken shortly after the start, when something goes wrong (under target, firmware throttle, freezes, fans at maximum) and
+when it asked to be; at most 30 requests per game by default. An answer takes seconds or more, so the second-by-second safety is local:
+
+* `HardwarePilot.cs` measures every change for about 40 s against the frames before. Big losses are undone within seconds, smaller
+  ones after measuring. A kept change goes when the game gets heavier, and is compared again now and then while the game is under target.
+* Power goes through the governor above. Heat guard, firmware throttle ceiling and crash guard stay in charge whatever Claude says.
+* What was kept is remembered per game. `Ctrl+Alt+L` or the **Change the hardware by itself** switch puts everything back.
+* Graphics settings are only shown as tips. D-Helper never edits game files.
 * Claude gets the laptop model, the game's name and the measurements. It has no tools: no files, commands or web access
   (`ClaudeAdvisor.cs`). That matters because D-Helper, and so what it starts, runs as administrator.
+* `claude-actions.csv` in `%APPDATA%\D-Helper\` records every decision and its result.
 * No internet, not signed in or out of usage: everything else works as before.
 
 The mechanisms underneath:
@@ -164,7 +178,8 @@ src/
   RyzenSmu.cs        Ryzen SMU via PawnIO: undervolt, Tctl limit, power limits, PM-table telemetry
   GameController.cs  auto game detection, load-gated undervolt, fans, steady clocks, crash guard, CSV logging
   PowerGovernor.cs   how much power a game gets, every second (no hardware access, tested in tests/)
-  ClaudeAdvisor.cs   advice from Claude through Claude Code: requests, limits, checking the answers
+  ClaudeAdvisor.cs   asks Claude through Claude Code: requests, limits, checking the answers
+  HardwarePilot.cs   carries out Claude's settings and undoes what costs frames (tested in tests/)
   SessionStats.cs    a session condensed to what Claude gets to see
   FpsMonitor.cs      per-process FPS and 1 % lows from DxgKrnl present events (ETW)
   CapLearner.cs      per-game memory: efficient budget and fastest steady power cap

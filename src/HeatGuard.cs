@@ -54,8 +54,10 @@ public sealed partial class GameController
         }
         float? gpu = LastGpu?.TempC;
         var t = LastTelemetry;
-        float cpuLimit = t == null ? 95 : (_appliedTctl > 0 ? _appliedTctl : t.TctlLimit);
+        float cpuLimit = t == null ? 95 : (_appliedTctl > 0 ? HeatLimitC : t.TctlLimit);
         bool cpuHot = t != null && t.TctlValue >= cpuLimit - 3 && LastCpuLoad >= GamingLoadPct;
+        // Comparing with the player's own CPU limit for 20 s (HardwarePilot) isn't worth a minute of full fans; the CPU's limit still holds.
+        if (_pilot.Rechecking) cpuHot = false;
         bool gpuHot = gpu >= _config.GpuHotC;
         bool gpuCrit = gpu >= _config.GpuCriticalC;
         // Calm mirrors the triggers. The CPU must not block it just for sitting at its limit at light load: on this

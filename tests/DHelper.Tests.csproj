@@ -9,5 +9,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\src\PowerGovernor.cs" />
+    <Compile Include="..\src\HardwarePilot.cs" />
   </ItemGroup>
 </Project>

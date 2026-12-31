@@ -38,7 +38,9 @@ public sealed class CapLearner
         public int? CeilingW { get; set; }           // above this the firmware hard-throttled the CPU (0.4 GHz)
         public int? CeilingTriggerW { get; set; }    // lowest peak that set off such a throttle
         public int? NeededMoreThanW { get; set; }    // highest power that demonstrably cost frames last time
-        public string? ClaudeFans { get; set; }      // from Claude's last review of this game
+        public HardwarePilot.Plan? Plan { get; set; } // Claude's hardware settings that held the frames in this game
+        public HardwarePilot.Plan? NextPlan { get; set; } // from Claude's review: tested first next time
+        public double PlanFps { get; set; }          // the frame rate they were kept at
         public string? ClaudeNote { get; set; }
         public List<ClaudeAdvisor.Tip>? ClaudeTips { get; set; }
         public double? ClaudeFps { get; set; }       // average FPS of the session those tips came from
@@ -188,8 +190,25 @@ public sealed class CapLearner
         if (heldW is int w) RecordEfficient(w);
     }
 
-    public (string Fans, string? Note, IReadOnlyList<ClaudeAdvisor.Tip> Tips) ClaudeAdvice(string game) =>
-        _store.Games.TryGetValue(game, out var p) ? (p.ClaudeFans ?? "auto", p.ClaudeNote, p.ClaudeTips ?? new()) : ("auto", null, Array.Empty<ClaudeAdvisor.Tip>());
+    public (string? Note, IReadOnlyList<ClaudeAdvisor.Tip> Tips) ClaudeAdvice(string game) =>
+        _store.Games.TryGetValue(game, out var p) ? (p.ClaudeNote, p.ClaudeTips ?? new()) : (null, Array.Empty<ClaudeAdvisor.Tip>());
+
+    public (HardwarePilot.Plan? Plan, double Fps) KeptPlan(string game) => _store.Games.TryGetValue(game, out var p) ? (p.Plan, p.PlanFps) : (null, 0);
+
+    public HardwarePilot.Plan? TakeNextPlan(string game)
+    {
+        if (!_store.Games.TryGetValue(game, out var p)) return null;
+        var plan = p.NextPlan;
+        p.NextPlan = null;
+        return plan;
+    }
+
+    public void RecordPlan(string game, HardwarePilot.Plan plan, double fps)
+    {
+        if (!_store.Games.TryGetValue(game, out var p)) return;
+        (p.Plan, p.PlanFps) = (plan, Math.Round(fps, 1));
+        Save();
+    }
 
     public IReadOnlyList<ClaudeAdvisor.Tip>? EarlierTips(string game) => _store.Games.TryGetValue(game, out var p) ? p.ClaudeTips : null;
     public double? EarlierFps(string game) => _store.Games.TryGetValue(game, out var p) ? p.ClaudeFps : null;
@@ -197,8 +216,9 @@ public sealed class CapLearner
     public void RecordClaude(string game, ClaudeAdvisor.Answer a, double avgFps)
     {
         if (!_store.Games.TryGetValue(game, out var p)) return;
-        (p.ClaudeFans, p.ClaudeNote, p.ClaudeTips, p.ClaudeFps) = (a.Fans, a.Note, a.Tips.ToList(), avgFps);
+        (p.ClaudeNote, p.ClaudeTips, p.ClaudeFps) = (a.Note, a.Tips.ToList(), avgFps);
         if (a.PowerW is int w) p.EfficientBudgetW = w;
+        p.NextPlan = a.Plan;
         p.Updated = DateTime.Now;
         Save();
     }

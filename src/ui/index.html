@@ -153,6 +153,9 @@
   .tip { padding: 11px 14px; border-radius: 14px; background: rgba(255,255,255,.04); box-shadow: inset 0 0 0 1px rgba(255,255,255,.09); font-size: 12.8px; line-height: 1.45; color: var(--text-2); }
   .tip b { color: #fff; font-family: var(--head); font-size: 13.5px; }
   .tip .to { color: var(--gold-1); font-weight: 600; }
+  .tip.kept { box-shadow: inset 0 0 0 1px rgba(54,211,153,.35); }
+  .tip small { color: var(--text-3); font-size: 12px; }
+  details summary { cursor: pointer; font-size: 12.8px; color: var(--text-2); font-weight: 600; }
   .claude-status { display: flex; align-items: center; gap: 10px; margin-top: 14px; font-size: 12px; color: var(--text-3); }
   .claude-status span { flex: 1; }
   .claude-status .problem { color: #ff8a98; }
@@ -368,11 +371,12 @@
           </div>
           <div class="ctl">
             <h3>Claude</h3>
-            <p>Claude looks at the measurements a few times per game and once afterwards. It suggests what power and fans to try, and which graphics settings to change. D-Helper tests every power suggestion and undoes it if it costs frames.</p>
-            <label class="toggle"><input type="checkbox" id="claudeEnabled"><span class="sw"></span>Let Claude advise</label>
+            <p>Claude runs the hardware while you play: CPU power, CPU temperature limit, Silent / Balanced / Turbo, fans and undervolt. It wakes up when something goes wrong and every few minutes. D-Helper checks each change and undoes it if it costs frames. Your own temperature limit and undervolt are never exceeded.</p>
+            <label class="toggle"><input type="checkbox" id="claudeEnabled"><span class="sw"></span>Use Claude</label>
+            <label class="toggle"><input type="checkbox" id="claudeAutopilot"><span class="sw"></span>Change the hardware by itself</label>
             <div class="seg" id="claudeModelSeg" style="margin-top:8px"><button data-claude-model="haiku">Haiku</button><button data-claude-model="sonnet">Sonnet</button><button data-claude-model="opus">Opus</button></div>
-            <h3 style="margin-top:16px">Requests per game</h3>
-            <div class="stepper"><button data-step="claude" data-d="-1">−</button><span id="claudeCallsV">--</span><button data-step="claude" data-d="1">+</button></div>
+            <h3 style="margin-top:16px">Most requests per game</h3>
+            <div class="stepper"><button data-step="claude" data-d="-5">−</button><span id="claudeCallsV">--</span><button data-step="claude" data-d="5">+</button></div>
             <div class="note">Uses your own Claude plan through Claude Code on this PC, and counts toward its usage limits. Sends the laptop model, the game's name and the measurements.</div>
           </div>
           <div class="ctl">
@@ -440,9 +444,11 @@
       </section>
 
       <section class="card" id="claudeCard" style="display:none">
-        <div class="eyebrow">Claude's advice <span class="right" id="claudeGame"></span></div>
+        <div class="eyebrow">Claude <span class="right" id="claudeGame"></span></div>
+        <div class="chips" id="claudeActive" style="margin-bottom:10px"></div>
         <div class="gm-sub" id="claudeNote" style="margin-top:0"></div>
-        <div class="tips" id="claudeTips"></div>
+        <div class="tips" id="claudeChanges"></div>
+        <details id="claudeTipsBox" style="margin-top:12px"><summary>Graphics tips</summary><div class="tips" id="claudeTips"></div></details>
         <div class="claude-status"><span id="claudeStatus"></span><button class="btn btn-ghost btn-sm" id="askClaude" data-cmd="askClaude">Ask now</button></div>
       </section>
 
@@ -466,7 +472,7 @@
   const $ = id => document.getElementById(id);
   const host = window.chrome && window.chrome.webview;
   const send = msg => host ? host.postMessage(msg) : console.log("send", msg);
-  let cfg = null, lastLagCount = null;
+  let cfg = null, lastLagCount = null, lastChanges = null;
   const hist = []; // {temp, clock, thr, lim, lag}
 
   // ---------- incoming ----------
@@ -601,8 +607,12 @@
     const cl = s.claude || {};
     $("claudeCard").style.display = cl.enabled ? "" : "none";
     $("claudeGame").textContent = (cl.game || "").replace(/\.exe$/i, "");
-    $("claudeNote").textContent = cl.note || (cl.problem ? "No advice yet." : s.game ? "Claude takes a first look after about 3 minutes of play." : "Start a game and Claude will take a look.");
+    $("claudeNote").textContent = cl.note || (cl.problem ? "No advice yet." : s.game ? "Claude takes a first look after about a minute of play." : "Start a game and Claude will take a look.");
     $("claudeTips").innerHTML = (cl.tips || []).map(t => `<div class="tip"><b>${esc(t.setting)}</b> <span class="to">${esc(t.change)}</span><br>${esc(t.why)}</div>`).join("");
+    $("claudeTipsBox").style.display = (cl.tips || []).length ? "" : "none";
+    $("claudeActive").innerHTML = cl.testing ? `<span class="chip gold">Testing: ${esc(cl.active || "your own settings")}</span>` : cl.active ? `<span class="chip on">${esc(cl.active)}</span>` : "";
+    const chg = JSON.stringify(cl.changes || []);
+    if (chg !== lastChanges) { lastChanges = chg; $("claudeChanges").innerHTML = (cl.changes || []).map(c => `<div class="tip ${c.result === "kept" ? "kept" : ""}"><b>${esc(c.change)}</b> <span class="to">${esc(c.result)}</span><br><small>${esc(c.time)} · ${Math.round(c.fpsBefore)} → ${Math.round(c.fpsAfter)} fps · fans ${c.fanBefore} → ${c.fanAfter} rpm · ${c.powerBefore} → ${c.powerAfter} W</small></div>`).join(""); }
     $("claudeStatus").className = cl.problem ? "problem" : "";
     $("claudeStatus").textContent = (cl.status || "") + (cl.calls && !cl.problem ? ` · ${cl.calls} of ${cl.maxCalls} requests` : "");
     $("askClaude").disabled = !!cl.busy || !s.game;
@@ -645,6 +655,7 @@
     $("quietFans").checked = !!cfg.quietFans;
     $("heatGuard").checked = cfg.heatGuard !== false;
     $("claudeEnabled").checked = cfg.claudeEnabled !== false;
+    $("claudeAutopilot").checked = cfg.claudeAutopilot !== false;
     setOn("claudeModelSeg", "claudeModel", cfg.claudeModel);
     $("claudeCallsV").textContent = cfg.claudeCalls;
     $("desktopSaver").checked = cfg.desktopSaver !== false;
@@ -682,7 +693,7 @@
     if (b.dataset.speed) { cfg.lightSpeed = +b.dataset.speed; setOn("speedSeg", "speed", cfg.lightSpeed); send({ cmd: "light", mode: cfg.lightMode, color: cfg.lightColor, speed: cfg.lightSpeed }); }
     if (b.dataset.color) setColor(b.dataset.color);
     if (b.dataset.claudeModel) { cfg.claudeModel = b.dataset.claudeModel; setOn("claudeModelSeg", "claudeModel", cfg.claudeModel); send({ cmd: "claudeModel", value: cfg.claudeModel }); }
-    if (b.dataset.step === "claude") { cfg.claudeCalls = Math.max(2, Math.min(30, cfg.claudeCalls + +b.dataset.d)); $("claudeCallsV").textContent = cfg.claudeCalls; send({ cmd: "claudeCalls", value: cfg.claudeCalls }); }
+    if (b.dataset.step === "claude") { cfg.claudeCalls = Math.max(5, Math.min(100, cfg.claudeCalls + +b.dataset.d)); $("claudeCallsV").textContent = cfg.claudeCalls; send({ cmd: "claudeCalls", value: cfg.claudeCalls }); }
     if (b.dataset.advice) send({ cmd: "advice", id: b.dataset.advice });
     if (b.dataset.step === "uv") { cfg.gameUv = Math.max(-50, Math.min(0, cfg.gameUv + +b.dataset.d)); $("uvV").textContent = cfg.gameUv; send({ cmd: "gameUv", value: cfg.gameUv }); }
     if (b.dataset.step === "fps") { cfg.targetFps = Math.max(30, Math.min(240, cfg.targetFps + +b.dataset.d)); $("targetFpsV").textContent = cfg.targetFps + " fps"; send({ cmd: "targetFps", value: cfg.targetFps }); }
@@ -697,6 +708,7 @@
   $("fanBoost").addEventListener("change", e => send({ cmd: "fanBoost", value: e.target.checked }));
   $("quietFans").addEventListener("change", e => send({ cmd: "quietFans", value: e.target.checked }));
   $("heatGuard").addEventListener("change", e => send({ cmd: "heatGuard", value: e.target.checked }));
+  $("claudeAutopilot").addEventListener("change", e => send({ cmd: "claudeAutopilot", value: e.target.checked }));
   $("claudeEnabled").addEventListener("change", e => send({ cmd: "claudeEnabled", value: e.target.checked }));
   $("desktopSaver").addEventListener("change", e => send({ cmd: "desktopSaver", value: e.target.checked }));
   $("applyOnStart").addEventListener("change", e => send({ cmd: "applyOnStart", value: e.target.checked }));
@@ -772,7 +784,7 @@
   if (host) { send({ cmd: "ready" }); return; }
 
   // Mock data so the page can be previewed in a normal browser.
-  onMessage({ type: "config", model: "ROG Strix G513QY", mode: 1, battery: 60, batteryNotSet: false, gpuSupported: false, keyboard: 1, lightMode: 0, lightColor: "#bb0000", lightSpeed: 1, lightBar: true, gameEnabled: true, games: ["bf6.exe"], gameUv: -40, safeUv: 0, gameTarget: 95, steadyClocks: true, targetFps: 60, claudeEnabled: true, claudeModel: "sonnet", claudeCalls: 8, hotkey: "Ctrl+Alt+L", runAtLogin: true, applyOnStart: true });
+  onMessage({ type: "config", model: "ROG Strix G513QY", mode: 1, battery: 60, batteryNotSet: false, gpuSupported: false, keyboard: 1, lightMode: 0, lightColor: "#bb0000", lightSpeed: 1, lightBar: true, gameEnabled: true, games: ["bf6.exe"], gameUv: -40, safeUv: 0, gameTarget: 95, steadyClocks: true, targetFps: 60, claudeEnabled: true, claudeModel: "sonnet", claudeAutopilot: true, claudeCalls: 30, hotkey: "Ctrl+Alt+L", runAtLogin: true, applyOnStart: true });
   let mockLag = 0;
   document.addEventListener("click", e => { if (e.target.closest("[data-cmd=lag]")) { mockLag++; toast("CPU was at its limit (95°C, 3.31 GHz, load 96%). Responding: fans maxed, steadier power cap."); } });
   let k = 0;
@@ -800,7 +812,7 @@
       learned: [{ game: "Wow.exe", efficientBudgetW: 48, bestCapW: null, sessions: 5, testedCaps: 0, minutes: 210 }, { game: "bf6.exe", efficientBudgetW: null, bestCapW: 98, bestClockMhz: 3415, sessions: 3, testedCaps: 4, minutes: 42 }],
       fps: 74 + Math.sin(k / 5) * 6 + Math.random() * 3, fpsLow: 63 + Math.random() * 3, targetFps: 60, strategy: "Efficient", budgetW: 62, savingW: 93, modeName: "Balanced",
       advice: k % 60 > 46 && throttling ? [{ id: "airflow", text: "Lift the back of the laptop or use a cooling pad: the fans are already at maximum.", actionLabel: null }, { id: "fps-cap", text: "Cap the game's frame rate a little below your average FPS. Steady frames beat spikes and throttle dips.", actionLabel: null }] : [],
-      claude: { enabled: true, busy: false, problem: false, status: "Last checked 21:14", game: "KingdomCome.exe", calls: 2, maxCalls: 8, note: "The graphics card is busy all the time while the CPU has room, so graphics settings decide your frame rate here, not power.", tips: [{ setting: "Shadows", change: "Ultra → High", why: "Usually the biggest gain for the least visible change." }, { setting: "Upscaling (FSR)", change: "Off → Quality", why: "Takes load off the graphics card, which is what limits you." }] },
+      claude: { enabled: true, busy: false, problem: false, status: "Last checked 21:14", game: "KingdomCome.exe", calls: 4, maxCalls: 30, autopilot: true, active: "CPU limit 88°C, Turbo mode", testing: false, changes: [{ time: "21:14:02", change: "CPU limit 88°C", result: "kept", fpsBefore: 58, fpsAfter: 58, fanBefore: 6300, fanAfter: 4700, powerBefore: 106, powerAfter: 84 }, { time: "21:09:40", change: "fans quiet", result: "undone: cost frames", fpsBefore: 58, fpsAfter: 54, fanBefore: 6300, fanAfter: 5200, powerBefore: 106, powerAfter: 101 }], note: "The graphics card is busy all the time while the CPU has room, so I'm giving it more of the shared cooling.", tips: [{ setting: "Shadows", change: "Ultra → High", why: "Usually the biggest gain for the least visible change." }, { setting: "Upscaling (FSR)", change: "Off → Quality", why: "Takes load off the graphics card, which is what limits you." }] },
       crashGuardMessage: null });
   }, 250);
 })();

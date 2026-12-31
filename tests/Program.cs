@@ -90,6 +90,8 @@ Console.WriteLine("Situations from real sessions");
     Check(r.LongestHeld <= 6, "a wrong learned value can't hold a game back");
 }
 
+PilotTests.Run(Check);
+
 int games = args.Select(a => int.TryParse(a, out int n) ? n : 0).DefaultIfEmpty(0).Max();
 if (games == 0) games = 5000;
 Console.WriteLine($"{games} random games");

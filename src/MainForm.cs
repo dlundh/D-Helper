@@ -136,7 +136,8 @@ public sealed class MainForm : Form
         heatGuard = _config.HeatGuard,
         claudeEnabled = _config.ClaudeEnabled,
         claudeModel = _config.ClaudeModel,
-        claudeCalls = _config.ClaudeCallsPerSession,
+        claudeAutopilot = _config.ClaudeAutopilot,
+        claudeCalls = _config.ClaudeMaxCalls,
         hotkey = _hotkeyRegistered ? "Ctrl+Alt+L" : null,
         runAtLogin = AppConfig.RunAtLogin,
         applyOnStart = _config.ApplyOnStartup,
@@ -221,11 +222,12 @@ public sealed class MainForm : Form
                 case "quietFans": _config.QuietFans = Bool(); _config.Save(); break;
                 case "targetFps": _config.TargetFps = Math.Clamp(Int(), 30, 240); _config.Save(); break;
                 case "lag": ReportLag(); break;
-                case "claudeEnabled": _config.ClaudeEnabled = Bool(); _config.Save(); break;
+                case "claudeEnabled": _config.ClaudeEnabled = Bool(); _config.Save(); _game.AutopilotChanged(); break;
+                case "claudeAutopilot": _config.ClaudeAutopilot = Bool(); _config.Save(); _game.AutopilotChanged(); break;
                 case "claudeModel":
                     if (m.GetProperty("value").GetString() is "haiku" or "sonnet" or "opus") { _config.ClaudeModel = m.GetProperty("value").GetString()!; _config.Save(); }
                     break;
-                case "claudeCalls": _config.ClaudeCallsPerSession = Math.Clamp(Int(), 2, 30); _config.Save(); break;
+                case "claudeCalls": _config.ClaudeMaxCalls = Math.Clamp(Int(), 5, 100); _config.Save(); break;
                 case "askClaude": Post(new { type = "toast", text = _game.AskClaudeNow() }); break;
                 case "resetLearning": _game.Learner.Reset(); Post(new { type = "toast", text = "Learning reset: D-Helper will learn each game again." }); break;
                 case "advice": _game.RunAdvice(m.GetProperty("id").GetString() ?? ""); PostConfig(); break;
@@ -358,7 +360,7 @@ public sealed class MainForm : Form
         }
 
         string data = AppConfig.Folder;
-        foreach (var name in new[] { "config.json", "learning.json", "log.txt", "log-2.txt", "lag-reports.csv" })
+        foreach (var name in new[] { "config.json", "learning.json", "log.txt", "log-2.txt", "lag-reports.csv", "claude-actions.csv" })
             if (File.Exists(Path.Combine(data, name))) CopyShared(Path.Combine(data, name), name);
         foreach (var f in new DirectoryInfo(data).GetFiles("session-*.csv").OrderByDescending(f => f.LastWriteTime).Take(5))
             CopyShared(f.FullName, f.Name);

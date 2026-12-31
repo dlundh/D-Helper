@@ -54,6 +54,8 @@ public sealed class PowerGovernor
 
     public int BudgetW { get; private set; }
     public bool FullPower => _full;
+    /// <summary>In the middle of a power test or of giving power back.</summary>
+    public bool Busy => _state != State.Hold;
     /// <summary>Lowest budget that held the frames for a minute this session.</summary>
     public int? ProvenW { get; private set; }
     /// <summary>Highest budget that demonstrably cost frames this session.</summary>
@@ -87,6 +89,9 @@ public sealed class PowerGovernor
 
     /// <summary>Something to try next (from Claude). Tried like any other saving: measured, and undone if it costs frames.</summary>
     public void Suggest(int watts) => _hintW = watts;
+
+    /// <summary>Something else is being measured, or savings disturb the game: no new power tests before this.</summary>
+    public void Postpone(DateTime until) { if (_nextTrial < until) _nextTrial = until; }
 
     /// <summary>The player felt a stutter, or the cap choked the CPU: full power now, no savings for a while.</summary>
     public void RestoreNow(DateTime now, int holdSeconds, bool blameBudget)
